@@ -178,6 +178,18 @@ interface IAudioCaptureClient
     int GetNextPacketSize(out uint numFrames);
 }
 
+// DirectComposition 后端（dcomp_shim.dll）：只负责把一张预乘 BGRA 位图贴进 DComp 表面并提交，
+// 比 UpdateLayeredWindow 少掉「等 DWM 合成」那 15ms。默认不启用，加 --dcomp 才走。
+static class DCompShim
+{
+    [DllImport("dcomp_shim.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern IntPtr DC_Init(IntPtr hwnd, int maxW, int maxH);
+    [DllImport("dcomp_shim.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern int DC_Frame(IntPtr ctx, IntPtr bits, int stride, int w, int h, int x, int y, int alphaPct);
+    [DllImport("dcomp_shim.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern void DC_Shutdown(IntPtr ctx);
+}
+
 class SampleQueue
 {
     float[] buf = new float[16000 * 4];
@@ -1195,6 +1207,8 @@ static class Style
     public static Color SpeakerColor = Color.FromArgb(243, 141, 189);   // 原生「电台：」粉 #F38DBD
 
     public static bool MusicOn = true;
+    // 普通字幕（电台/播客主条）文字交给 Direct2D 直出。关掉＝回到 GDI+ 三层合成。
+    public static bool D2DSub = true;
     // 歌词只显示自己播放的音乐（车载电台/随身听）。街上店里别人放的歌不出词。
     public static bool MusicOwnOnly = false;
     public static bool MusicEn = true;        // 歌词里是否显示英文原句（关掉只留中文译文）
@@ -1274,6 +1288,9 @@ static class Style
     // 方位聚焦键：按住够久才进聚焦，松开退出。车上 / 车下是两套动作，分两个键
     public static string FocusKey = "RButton";       // 步行
     public static string FocusKeyCar = "";           // 车上（留空＝跟步行同一个键）
+    // 方位聚焦总开关：关掉就不装任何监听（现在走轮询，也不起线程），
+    // 给「不想要这个功能」或「怀疑它影响输入」的人一个彻底的关法
+    public static bool FocusOn = true;
     // 路人识别强度：0 宽松(-65dB) / 1 标准(-57dB) / 2 严格(-50dB)，写进 npc 库的 silence_db。
     // 只影响 npc 这一路：人走远、声音衰减到阈值以下就整窗判静音，不再出新句。
     public static int NpcGain = 1;
@@ -1865,6 +1882,82 @@ class Hud : Form
 {
     const int HOTKEY_ID = 0x5A5A;
     const int WM_HOTKEY = 0x0312;
+
+    // ---- 普通字幕 D2D 直出 ----
+    // 老路子是「白字遮罩 + 描边遮罩 + 颜色层」三层合成，两层合成的遮罩和颜色层
+    // 差 1~2px 就会在字上出现黑条；这里直接让 D2D 出带描边的彩色字，只有一层。
+    static bool subD2DReady, subD2DFailed, subMaskOn;
+    static int subW, subH;
+    static float subRing;   // DrawMasked 传下来的描边半径，交给随后的 SubColor
+    static long subTextUs, subCopyUs;
+    static string subLastErr = "";
+    static List<SSub> subList = new List<SSub>();
+    struct SSub { public string T; public float X, Y, H, Sz, Ring; public uint Color; public RectangleF Clip; }
+
+    static bool EnsureSubD2D(int w, int h)
+    {
+        if (!Style.D2DSub || subD2DFailed) return false;
+        if (!subD2DReady)
+        {
+            if (D2DSub.DT_Init(w, h, 1) != 1) { subD2DFailed = true; subLastErr = "init " + w + "x" + h; Log("[subD2D] init failed"); return false; }
+            subD2DReady = true; subW = w; subH = h;
+            Log("[subD2D] init ok " + w + "x" + h);
+        }
+        else if (w != subW || h != subH)
+        {
+            if (D2DSub.DT_Resize(w, h) != 1) { subD2DFailed = true; subLastErr = "resize " + w + "x" + h; Log("[subD2D] resize failed " + w + "x" + h); return false; }
+            subW = w; subH = h;
+        }
+        return true;
+    }
+
+    // 彩色层：走 D2D 时只入队（颜色取自画刷），否则照旧 GDI+
+    static void SubColor(Graphics gc, string s, Font f, Brush b, RectangleF r, StringFormat sf, RectangleF clip)
+    {
+        if (!subMaskOn) { gc.DrawString(s, f, b, r, sf); return; }
+        if (string.IsNullOrEmpty(s)) return;
+        var sb = b as SolidBrush;
+        var e = new SSub
+        {
+            T = s, X = r.X, Y = r.Y, H = r.Height, Sz = f.Size,
+            Color = sb != null ? (uint)sb.Color.ToArgb() : 0xFFFFFFFFu,
+            Ring = subRing, Clip = clip
+        };
+        subList.Add(e);
+        subRing = 0f;
+    }
+
+    unsafe bool FlushSubD2D(Bitmap dst, int w, int h)
+    {
+        long __t0 = Worker.NowUs();
+        D2DSub.DT_Begin();
+        for (int i = 0; i < subList.Count; i++)
+        {
+            var e = subList[i];
+            bool clip = e.Clip.Width > 1f && e.Clip.Height > 1f;
+            if (clip) D2DSub.DT_ClipBox(e.Clip.X, e.Clip.Y, e.Clip.Right, e.Clip.Bottom);
+            D2DSub.DT_Text3(e.T, e.X, e.Y, e.Sz, e.Color, e.Ring, 0xFF000000u, e.H, 1f);
+            if (clip) D2DSub.DT_ClipPop();
+        }
+        int n = subList.Count;
+        subList.Clear();
+        if (D2DSub.DT_End() != 1) return false;
+        long __t1 = Worker.NowUs();
+        int stride = D2DSub.DT_Stride();
+        IntPtr src = D2DSub.DT_Bits();
+        var data = dst.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            if (data.Stride == w * 4)
+                Buffer.MemoryCopy((void*)src, (void*)data.Scan0, (long)w * 4 * h, (long)w * 4 * h);
+            else
+                for (int y = 0; y < h; y++)
+                    Buffer.MemoryCopy((void*)(src + y * stride), (void*)(data.Scan0 + y * data.Stride), w * 4, w * 4);
+        }
+        finally { dst.UnlockBits(data); }
+        subCopyUs = Worker.NowUs() - __t1; subTextUs = __t1 - __t0;
+        return true;
+    }
 
     // audio_id → 说话人身份。引擎侧只在「这一句匹配上库里那条」时才下发 voice，
     // 实际跑起来大多为空，路人编号/颜色跟着乱跳、锁定也锁不上。
@@ -3344,20 +3437,20 @@ class Hud : Form
         return vk != 0;
     }
 
-    static IntPtr mouseHook = IntPtr.Zero;
-    static Win32.LowLevelMouseProc mouseProc;
-    static int lockMouseBtn = 0;      // 1 = Mouse4（XBUTTON1）, 2 = Mouse5（XBUTTON2）
+    static int lockMouseBtn = 0;      // 1 = Mouse4（XBUTTON1）, 2 = Mouse5（XBUTTON2）（保留字段，功能已废弃）
     // 聚焦键两组：[0] 步行 [1] 车上。1 右键 2 中键 3 Mouse4 4 Mouse5 0 = 用键盘
     static int[] focusMouseBtn = new int[] { 1, 1 };
     static uint[] focusVk = new uint[] { 0, 0 };
     static uint[] focusMods = new uint[] { 0, 0 };
     static int focusDownSrc;          // 当前是哪个键在按着（1 步行 / 2 车上），0 = 没按
-    static IntPtr keyHook = IntPtr.Zero;
-    static Win32.LowLevelKeyboardProc keyProc;
-    static Hud lockTarget;            // 钩子是静态的，得知道回调谁
+    static Hud lockTarget;            // 轮询是静态的，得知道回调谁
     static int rDownTick;             // 右键按下时刻，0 表示已松开
     static System.Windows.Forms.Timer holdTimer;           // 长按计时：按住够久才进聚焦
     static bool focusByHold;          // 这次聚焦是长按带起来的，松手时要一起收掉
+    // 轮询线程：替代原来的 WH_MOUSE_LL / WH_KEYBOARD_LL
+    static Thread focusPoll;
+    static volatile bool focusPollRun;
+    static readonly bool[] focusPollDown = new bool[2];
 
     // ---------- 方位（左右 / 前后） ----------
     // 采集回调里每个包都算了 8 个声道的 RMS，这里换成两个比值存成时间序列。
@@ -3540,16 +3633,24 @@ class Hud : Form
         return true;
     }
 
-    // 按当前配置装聚焦键的钩子：鼠标键走鼠标钩子，键盘键再加一个键盘钩子
+    // 按当前配置起聚焦键的轮询：不再装低级钩子。
+    // 低级鼠标钩子会把全系统的鼠标事件串行送到我们 UI 线程上，我们一忙（重绘、GC），
+    // 所有人的鼠标就跟着顿一下；轮询只读键位状态，不参与输入链路，谁都不牵连。
     bool InstallFocusHooks()
     {
         ParseFocusKey(Style.FocusKey, 0);
         ParseFocusKey(string.IsNullOrEmpty(Style.FocusKeyCar) ? Style.FocusKey : Style.FocusKeyCar, 1);
         focusDownSrc = 0;
-        UninstallKeyHook();
-        InstallMouseHook();                 // 不吞消息，常驻无害
-        if (focusVk[0] != 0 || focusVk[1] != 0) return InstallKeyHook();
-        return mouseHook != IntPtr.Zero;
+        if (!Style.FocusOn)
+        {
+            StopFocusPoll();
+            focusOn = false; focusByHold = false;
+            Log("focus off（方位聚焦已关闭，不监听任何输入）");
+            return false;
+        }
+        StartFocusPoll();
+        Log("focus poll on btn=" + focusMouseBtn[0] + "/" + focusMouseBtn[1] + " vk=" + focusVk[0] + "/" + focusVk[1]);
+        return true;
     }
 
     // 只负责装方位聚焦键的钩子（锁定说话人整套已移除）
@@ -3560,20 +3661,67 @@ class Hud : Form
         return InstallFocusHooks();
     }
 
-    bool InstallMouseHook()
+    // ---------- 方位聚焦键：16ms 轮询（替代原来的低级鼠标/键盘钩子） ----------
+
+    static bool FocusMouseDown(int mb)
     {
-        if (mouseHook != IntPtr.Zero) return true;
-        mouseProc = MouseHookProc;      // 存静态字段，别让委托被回收
-        mouseHook = Win32.SetWindowsHookEx(Win32.WH_MOUSE_LL, mouseProc, Win32.GetModuleHandle(null), 0);
-        int err = Marshal.GetLastWin32Error();
-        Log("npc lock mouse hook=" + (mouseHook != IntPtr.Zero) + " btn=" + lockMouseBtn + " err=" + err);
-        try
+        int vk = mb == 1 ? 0x02 : (mb == 2 ? 0x04 : (mb == 3 ? 0x05 : 0x06));
+        return (Win32.GetAsyncKeyState(vk) & 0x8000) != 0;
+    }
+
+    static bool FocusKeyDown(int i)
+    {
+        if (focusMouseBtn[i] != 0) return FocusMouseDown(focusMouseBtn[i]);
+        if (focusVk[i] == 0) return false;
+        // 键盘键：组合键的修饰键要一起按住才算
+        return (Win32.GetAsyncKeyState((int)focusVk[i]) & 0x8000) != 0 && ModsDown(i);
+    }
+
+    static void StartFocusPoll()
+    {
+        StopFocusPoll();
+        focusPollDown[0] = false; focusPollDown[1] = false;
+        focusPollRun = true;
+        focusPoll = new Thread(FocusPollLoop)
         {
-            System.IO.File.AppendAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "npc-lock.log"),
-                DateTime.Now.ToString("HH:mm:ss.fff") + " hook=" + (mouseHook != IntPtr.Zero) + " btn=" + lockMouseBtn + " err=" + err + "\r\n");
+            IsBackground = true,
+            Name = "focus-poll",
+            Priority = ThreadPriority.AboveNormal
+        };
+        focusPoll.Start();
+    }
+
+    static void StopFocusPoll()
+    {
+        focusPollRun = false;
+        var t = focusPoll;
+        focusPoll = null;
+        if (t != null) { try { t.Join(400); } catch { } }
+    }
+
+    // 每 16ms 读一次键位状态。只做两件事：比对上一轮得出「按下 / 松开」的边沿，
+    // 然后转给 FocusDown / FocusUp。不碰任何输入队列，UI 线程再忙也波及不到别人。
+    static void FocusPollLoop()
+    {
+        long last = Worker.NowUs();
+        while (focusPollRun)
+        {
+            Thread.Sleep(16);
+            long now = Worker.NowUs();
+            // 间隔突然变大 = 线程被挂起过（UAC 安全桌面、机器刚唤醒）。
+            // 这一轮只把记录对齐到当前状态，不判按下沿，免得凭空翻转聚焦。
+            bool lag = now - last > 500000L;
+            last = now;
+            for (int i = 0; i < 2; i++)
+            {
+                bool down = FocusKeyDown(i);
+                if (down == focusPollDown[i]) continue;
+                focusPollDown[i] = down;
+                if (lag) continue;                       // 恢复后的第一轮：只对账，不办事
+                if (down) FocusDown(i + 1);
+                else FocusUp(i + 1);
+            }
         }
-        catch { }
-        return mouseHook != IntPtr.Zero;
     }
 
     static void ParseFocusKey(string s, int idx)
@@ -3590,22 +3738,7 @@ class Hud : Form
         focusMouseBtn[idx] = 1;
     }
 
-    bool InstallKeyHook()
-    {
-        if (keyHook != IntPtr.Zero) return true;
-        keyProc = KeyboardHookProc;
-        keyHook = Win32.SetWindowsHookEx(Win32.WH_KEYBOARD_LL, keyProc, Win32.GetModuleHandle(null), 0);
-        Log("focus keyboard hook=" + (keyHook != IntPtr.Zero) + " vk=" + focusVk[0] + "/" + focusVk[1]);
-        return keyHook != IntPtr.Zero;
-    }
-
-    void UninstallKeyHook()
-    {
-        if (keyHook == IntPtr.Zero) return;
-        try { Win32.UnhookWindowsHookEx(keyHook); } catch { }
-        keyHook = IntPtr.Zero;
-        keyProc = null;
-    }
+    // 键盘方向的聚焦键也走 FocusPollLoop 的轮询，不再需要 WH_KEYBOARD_LL
 
     static bool ModsDown(int idx)
     {
@@ -3633,82 +3766,9 @@ class Hud : Form
         if (h2 != null) { try { h2.BeginInvoke((Action)HoldEnd); } catch { } }
     }
 
-    static IntPtr KeyboardHookProc(int nCode, IntPtr wParam, IntPtr lParam)
-    {
-        try
-        {
-            if (nCode >= 0)
-            {
-                var kb = (Win32.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Win32.KBDLLHOOKSTRUCT));
-                int kmsg = (int)wParam;
-                for (int i = 0; i < 2; i++)
-                {
-                    if (focusVk[i] == 0 || kb.vkCode != focusVk[i]) continue;
-                    if ((kmsg == Win32.WM_KEYDOWN || kmsg == Win32.WM_SYSKEYDOWN) && ModsDown(i)) FocusDown(i + 1);
-                    else if (kmsg == Win32.WM_KEYUP || kmsg == Win32.WM_SYSKEYUP) FocusUp(i + 1);
-                }
-            }
-        }
-        catch { }
-        return Win32.CallNextHookEx(keyHook, nCode, wParam, lParam);
-    }
+    static void FocusUnused_KeyboardHookProc_Removed() { }
 
-    void UninstallMouseHook()
-    {
-        if (mouseHook == IntPtr.Zero) return;
-        try { Win32.UnhookWindowsHookEx(mouseHook); } catch { }
-        mouseHook = IntPtr.Zero;
-        mouseProc = null;
-    }
-
-    static IntPtr MouseHookProc(int nCode, IntPtr wParam, IntPtr lParam)
-    {
-        try
-        {
-            int msg = nCode >= 0 ? (int)wParam : 0;
-            for (int i = 0; i < 2; i++)
-            {
-                int src = i + 1;
-                int mb = focusMouseBtn[i];
-                if (mb == 1)
-                {
-                    if (msg == Win32.WM_RBUTTONDOWN) FocusDown(src);
-                    else if (msg == Win32.WM_RBUTTONUP) FocusUp(src);
-                }
-                else if (mb == 2)
-                {
-                    if (msg == Win32.WM_MBUTTONDOWN) FocusDown(src);
-                    else if (msg == Win32.WM_MBUTTONUP) FocusUp(src);
-                }
-                else if ((mb == 3 || mb == 4) && (msg == Win32.WM_XBUTTONDOWN || msg == Win32.WM_XBUTTONUP))
-                {
-                    var mfx = (Win32.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Win32.MSLLHOOKSTRUCT));
-                    int fxBtn = (int)((mfx.mouseData >> 16) & 0xFFFF);
-                    if (fxBtn == mb - 2)
-                    {
-                        if (msg == Win32.WM_XBUTTONDOWN) FocusDown(src); else FocusUp(src);
-                    }
-                }
-            }
-            if (nCode >= 0 && lockMouseBtn != 0 && wParam == (IntPtr)Win32.WM_XBUTTONDOWN)
-            {
-                var md = (Win32.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Win32.MSLLHOOKSTRUCT));
-                int btn = (int)((md.mouseData >> 16) & 0xFFFF);
-                if (btn == lockMouseBtn)
-                {
-                    var h = lockTarget;
-                    if (h != null)
-                    {
-                        // 钩子线程不能做 UI 的事，扔回界面线程
-                        try { h.BeginInvoke((Action)h.ToggleNpcLock); } catch { }
-                    }
-                    return (IntPtr)1;       // 吞掉：这个侧键专供锁定，游戏收不到
-                }
-            }
-        }
-        catch { }
-        return Win32.CallNextHookEx(mouseHook, nCode, wParam, lParam);
-    }
+    static void FocusUnused_MouseHookProc_Removed() { }
 
     // 锁定 / 解锁：锁的时候记下当前这句的说话人，之后放行他和他的对话搭子（最多两人）
     public void ToggleNpcLock()
@@ -6387,12 +6447,17 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
                 }
             }
             // 超宽时像原生 DispatchTicker 那样横向滚一遍
-            if (Math.Max(tickerOverflow, tickerOverflowSrc) > 2f && line1.Length > 0 && untilUs > Worker.NowUs())
+            // 溢出不到 8 逻辑 px（约三分之一字宽）就别滚：那种量级滚起来是「每两秒抖一下」，
+            // 比直接贴边难看多了。滚动留的白也比固定 24px 收敛，免得短溢出被推走一大截。
+            float overAll = Math.Max(tickerOverflow, tickerOverflowSrc);
+            float kickAll = 8f * Style.UnitFor(LaneKey);
+            if (overAll > kickAll && line1.Length > 0 && untilUs > Worker.NowUs())
             {
                 float unit = Style.UnitFor(LaneKey);
+                float padAll = Math.Min(24f * unit, Math.Max(6f * unit, overAll * 0.5f));
                 long el = (Worker.NowUs() - tickerStartUs) / 1000;   // ms
                 float v = el > 1200 ? (el - 1200) * 42f * unit / 1000f : 0f;
-                if (v <= Math.Max(tickerOverflow, tickerOverflowSrc) + 24f * unit)
+                if (v <= overAll + padAll)
                 {
                     if (Math.Abs(v - tickerOff) > 0.5f) { tickerOff = v; Render(); }
                 }
@@ -6413,12 +6478,14 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
             }
         }
         // 主条英文超宽时也横向滚（跟警用那几条同一套时间基准）
-        if (Style.MusicEnScroll && tickerOverflowSrc > 2f && untilUs > Worker.NowUs())
+        float kickM = 8f * Style.UnitFor(LaneKey);
+        if (Style.MusicEnScroll && tickerOverflowSrc > kickM && untilUs > Worker.NowUs())
         {
             float unit = Style.UnitFor(LaneKey);
+            float padM = Math.Min(24f * unit, Math.Max(6f * unit, tickerOverflowSrc * 0.5f));
             long el = (Worker.NowUs() - tickerStartUs) / 1000;
             float v = el > 1200 ? (el - 1200) * 42f * unit / 1000f : 0f;
-            if (v <= tickerOverflowSrc + 24f * unit)
+            if (v <= tickerOverflowSrc + padM)
             {
                 if (Math.Abs(v - tickerOff) > 0.5f) { tickerOff = v; Render(); }
             }
@@ -6426,9 +6493,27 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
         }
     }
 
+    // 帧缓冲复用：这四张图以前每帧 new（1300×300×4B 一张，四张 ≈ 6MB/帧），
+    // 120ms 一次等于长期往 LOH 灌垃圾，几秒攒出一次 gen2 GC —— GC 期间 UI 线程全停，
+    // 而低级鼠标钩子的回调正排在 UI 线程上，于是别人感觉鼠标「过几秒顿一下」。
+    // 尺寸不变就一直用同一批，尺寸变了才重建。
+    Bitmap rFill, rOut, rCol, rDst;
+    static Bitmap ReuseBuf(ref Bitmap b, int w, int h)
+    {
+        if (b == null || b.Width != w || b.Height != h)
+        {
+            if (b != null) { try { b.Dispose(); } catch { } }
+            b = new Bitmap(Math.Max(1, w), Math.Max(1, h), PixelFormat.Format32bppArgb);
+        }
+        return b;
+    }
+
     void Render()
     {
         if (!IsHandleCreated) return;
+        // 复用了帧缓冲之后必须串行：万一有人从 worker 线程直接调，投回 UI 线程再画，
+        // 否则两帧同时往同一批 Bitmap 上画，会出现半张旧图
+        if (InvokeRequired) { try { BeginInvoke((Action)Render); } catch { } return; }
         if (IsPolice)
         {
             if (PoliceMode == 2) RenderExtraPolice();
@@ -6437,10 +6522,14 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
             return;
         }
         int w = logW > 0 ? logW : Width, h = logH > 0 ? logH : Height;
-        using (var maskFill = new Bitmap(w, h, PixelFormat.Format32bppArgb))
-        using (var maskOut = new Bitmap(w, h, PixelFormat.Format32bppArgb))
-        using (var colorMap = new Bitmap(w, h, PixelFormat.Format32bppArgb))
-        using (var outbmp = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+        long __h0 = Worker.NowUs();
+        var maskFill = ReuseBuf(ref rFill, w, h);
+        var maskOut = ReuseBuf(ref rOut, w, h);
+        var colorMap = ReuseBuf(ref rCol, w, h);
+        var outbmp = ReuseBuf(ref rDst, w, h);
+        bool subD2D = EnsureSubD2D(w, h);
+        subMaskOn = subD2D;
+        if (subD2D) subList.Clear();
         {
             var rect1 = RectangleF.Empty;
             var rect2 = RectangleF.Empty;
@@ -6448,9 +6537,12 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
             using (var go = Graphics.FromImage(maskOut))
             using (var gc = Graphics.FromImage(colorMap))
             {
-                g.Clear(Color.Black);
-                go.Clear(Color.Black);
-                gc.Clear(Color.Black);
+                if (!subD2D)
+                {
+                    g.Clear(Color.Black);
+                    go.Clear(Color.Black);
+                    gc.Clear(Color.Black);
+                }
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 go.SmoothingMode = SmoothingMode.AntiAlias;
                 gc.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
@@ -6505,9 +6597,9 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
                                 // 原生：电台/播客是粉，路人是暖黄
                                 var tagColor = IsNpcSpeaker(speaker) ? npcTag : Style.SpeakerColor;
                                 using (var tb = new SolidBrush(tagColor))
-                                    gc.DrawString(tag, f1, tb, rTag, sfL);
+                                    SubColor(gc, tag, f1, tb, rTag, sfL, RectangleF.Empty);
                                 DrawMasked(g, go, line1, f1, rTxt, sfL, white, IsPolice ? Style.OutPolice : Style.OutRadio);
-                                gc.DrawString(line1, f1, subBrush, rTxt, sfL);
+                                SubColor(gc, line1, f1, subBrush, rTxt, sfL, RectangleF.Empty);
                                 rect1 = new RectangleF(x0, y, total, h1);
                             }
                             else
@@ -6519,7 +6611,7 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
                                 bodyInk2 = ink; bodyLeft2 = bx;
                                 rect1 = new RectangleF(bx, y, ink, h1);
                                 DrawMasked(g, go, line1, f1, new RectangleF(bx, y, w - bx, h1), sfL, white, IsPolice ? Style.OutPolice : Style.OutRadio);
-                                gc.DrawString(line1, f1, subBrush, new RectangleF(bx, y, w - bx, h1), sfL);
+                                SubColor(gc, line1, f1, subBrush, new RectangleF(bx, y, w - bx, h1), sfL, RectangleF.Empty);
                             }
                             y += h1;
                         }
@@ -6528,11 +6620,22 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
                             var tgn2 = StringFormat.GenericTypographic;
                             float ink2 = g.MeasureString(en2, f2, PointF.Empty, tgn2).Width;
                             // 「英文长句滚动」打开时保住字号：放不下就横向滚，不再压字号
+                            float kickE = 8f * Style.UnitFor(LaneKey);
                             float enPad = 8f;
                             float avail2 = Math.Max(20f, w - enPad * 2);
                             float over2 = Math.Max(0f, ink2 - avail2);
+                            // 只超一点点时先把两侧留白收到 2px，多半就装下了；真装不下再交给滚动。
+                            // 这样「刚好压线」的长句不会既被裁掉半个字母、又反复抖。
+                            if (over2 > 0f && over2 <= kickE)
+                            {
+                                enPad = 2f;
+                                avail2 = Math.Max(20f, w - enPad * 2);
+                                over2 = Math.Max(0f, ink2 - avail2);
+                            }
                             if (Style.MusicEnScroll) tickerOverflowSrc = over2;
-                            float offE = over2 > 0.5f ? Math.Min(tickerOff, over2) : 0f;
+                            // 与 Tick() 用同一个门槛：小幅溢出直接贴边站住，不逐帧抖
+                            if (over2 <= kickE) tickerOff = 0f;
+                            float offE = over2 > kickE ? Math.Min(tickerOff, over2) : 0f;
                             // 英文行跟整条中文对齐居中（两行中心同一条竖线），不再按「正文」单独偏一格
                             float bx2;
                             if (over2 > 0.5f) bx2 = enPad;
@@ -6547,23 +6650,40 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
                             // 英文描边跟中文同粗，边缘才和中文一个质感
                             float ringEn = Style.EnRing(Style.EnOutRadio, IsPolice ? Style.OutPolice : Style.OutRadio);
                             var stE = g.Save(); var stEo = go.Save();
+                            RectangleF clipE = RectangleF.Empty;
                             if (over2 > 0.5f)
                             {
                                 var clE = new RectangleF(enPad, 0, avail2, h);
                                 g.SetClip(clE); go.SetClip(clE);
+                                clipE = clE;
                             }
                             DrawMasked(g, go, en2, f2, draw2, sfL, white, ringEn);
-                            gc.DrawString(en2, f2, enBrush, draw2, sfL);
+                            SubColor(gc, en2, f2, enBrush, draw2, sfL, clipE);
                             g.Restore(stE); go.Restore(stEo);
                         }
                     }
                 }
             }
-            if (Tint)
-                using (var g = Graphics.FromImage(maskFill))
-                    g.FillRectangle(Brushes.White, 0, 0, Math.Min(300, w), 40);
-
-            CompositeColor(maskFill, maskOut, colorMap, outbmp);
+            if (subD2D)
+            {
+                subMaskOn = false;
+                if (!FlushSubD2D(outbmp, w, h))
+                {
+                    subD2DFailed = true;
+                    Log("[subD2D] flush failed, fallback to GDI+");
+                    using (var gt = Graphics.FromImage(outbmp)) gt.Clear(Color.Transparent);
+                }
+                if (Tint)
+                    using (var gt = Graphics.FromImage(outbmp))
+                        gt.FillRectangle(Brushes.White, 0, 0, Math.Min(300, w), 40);
+            }
+            else
+            {
+                if (Tint)
+                    using (var g = Graphics.FromImage(maskFill))
+                        g.FillRectangle(Brushes.White, 0, 0, Math.Min(300, w), 40);
+                CompositeColor(maskFill, maskOut, colorMap, outbmp);
+            }
             if (Style.EnAlphaRadio < 100 && rect2.Height > 0) Style.FadeRect(outbmp, rect2, Style.EnAlphaRadio);
             // 原生 GameSubCaption.qml 的文字后面没有任何遮罩，这里也不铺
             bool wantDump = IsPolice ? DumpNextPolice : DumpNext;
@@ -6581,7 +6701,20 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
             }
             Apply(outbmp);
         }
+        HudPerf(Worker.NowUs() - __h0, subD2D);
     }
+
+    static int hudN; static long hudUs, hudT0;
+    static void HudPerf(long us, bool d2d)
+    {
+        hudUs += us; hudN++;
+        long now = Worker.NowUs();
+        if (hudT0 == 0) { hudT0 = now; return; }
+        if (now - hudT0 < 2000000) return;
+        Log(string.Format("[hudperf] win={0}ms frames={1} avg={2:0.00}ms d2d={3} text={4:0.00} copy={5:0.00}", (now - hudT0) / 1000, hudN, hudUs / 1000.0 / hudN, d2d ? 1 : 0, subTextUs / 1000.0, subCopyUs / 1000.0));
+        hudUs = 0; hudN = 0; hudT0 = now;
+    }
+
 
     // 原生 RadioLyricsOverlay.qml 的 contrastVeil：
     // 只在歌词行那一条窄带里、贴着屏幕外缘做线性渐变（采样点 0 / .35 / .65 / 1 = 0 / .05 / .13 / .24），
@@ -6724,6 +6857,9 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
     // 按圆周取点而不是 3×3 方阵，粗一点的时候边缘才是圆的，不会出方格齿。
     public static void DrawMasked(Graphics fillG, Graphics outG, string s, Font f, RectangleF r, StringFormat sf, Brush b, float ring)
     {
+        // D2D 直出时遮罩层不需要：描边由 DT_Text3 自己画。
+        // 这里只把描边半径转交给随后的 SubColor。
+        if (subMaskOn) { subRing = ring; return; }
         fillG.DrawString(s, f, b, r, sf);
         if (ring <= 0f) return;
         int n = ring < 1.5f ? 8 : (ring < 3f ? 12 : 20);
@@ -6784,15 +6920,18 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
         }
     }
 
-    public static unsafe void CompositeRange(byte* pf0, byte* po0, byte* pd0, int stride, int from, int to, int w, Color[] rowColor)
+    // 只合成文字真正覆盖的横向区间：3150 宽的画布，文字往往只占中间一段，
+    // 以前每个像素都要读两遍掩膜再判 alpha，大半时间花在空白上。
+    public static unsafe void CompositeRange(byte* pf0, byte* po0, byte* pd0, int stride, int from, int to, int x0, int x1, Color[] rowColor)
     {
+        int n = x1 - x0 + 1;
         for (int y = from; y < to; y++)
         {
-            byte* pf = pf0 + y * stride;
-            byte* po = po0 + y * stride;
-            byte* pd = pd0 + y * stride;
+            byte* pf = pf0 + y * stride + x0 * 4;
+            byte* po = po0 + y * stride + x0 * 4;
+            byte* pd = pd0 + y * stride + x0 * 4;
             Color c = rowColor[y];
-            for (int x = 0; x < w; x++)
+            for (int x = 0; x < n; x++)
             {
                 int i = x * 4;
                 int mf = pf[i + 2];
@@ -6819,10 +6958,19 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
         int w = dst.Width, h = dst.Height;
         var rowColor = new Color[h];
         for (int i = 0; i < h; i++) rowColor[i] = Color.White;
+        int y0 = h, y1 = -1, x0 = w, x1 = -1;
         for (int r = 0; r < rects.Count && r < colors.Count; r++)
         {
-            int t = Math.Max(0, (int)Math.Floor(rects[r].Top) - 2);
-            int b = Math.Min(h - 1, (int)Math.Ceiling(rects[r].Bottom) + 2);
+            // rects 记的是字的本体，不含描边：这里统一多留 16px，
+            // 描边再粗也不会被裁掉（原来全幅扫描看不出这个问题）
+            int t = Math.Max(0, (int)Math.Floor(rects[r].Top) - 16);
+            int b = Math.Min(h - 1, (int)Math.Ceiling(rects[r].Bottom) + 16);
+            int l = Math.Max(0, (int)Math.Floor(rects[r].Left) - 16);
+            int rt = Math.Min(w - 1, (int)Math.Ceiling(rects[r].Right) + 16);
+            if (t < y0) y0 = t;
+            if (b > y1) y1 = b;
+            if (l < x0) x0 = l;
+            if (rt > x1) x1 = rt;
             for (int y = t; y <= b; y++) rowColor[y] = colors[r];
         }
         var rect = new Rectangle(0, 0, w, h);
@@ -6833,16 +6981,31 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
         {
             int stride = df.Stride;
             IntPtr p1 = df.Scan0, p2 = dout.Scan0, p3 = dd.Scan0;
-            int nchunk = Math.Min(Math.Max(1, Environment.ProcessorCount), 16);
-            int per = (h + nchunk - 1) / nchunk;
-            var tasks = new System.Threading.Tasks.Task[nchunk];
-            for (int ci = 0; ci < nchunk; ci++)
+            // dst 每帧复用上一张图，不清就会留上一帧的字：整幅按 4 字节批量写 0，
+            // 比逐像素走一遍 alpha 判断快一个量级，然后再只合成文字矩形那一块
+            int n32 = stride >> 2;
+            for (int y = 0; y < h; y++)
             {
-                int a0 = ci * per, b0 = Math.Min(h, a0 + per);
-                if (a0 >= b0) { tasks[ci] = null; continue; }
-                tasks[ci] = System.Threading.Tasks.Task.Factory.StartNew(() => { unsafe { CompositeRange((byte*)p1, (byte*)p2, (byte*)p3, stride, a0, b0, w, rowColor); } });
+                uint* pu = (uint*)((byte*)p3 + y * stride);
+                for (int i = 0; i < n32; i++) pu[i] = 0;
             }
-            for (int ci = 0; ci < nchunk; ci++) if (tasks[ci] != null) tasks[ci].Wait();
+            int rows = y1 - y0 + 1;
+            if (rows > 0)
+            {
+                // 块数按实际行数走：174 行切 16 段，每段十来行，任务创建的开销比干活还大
+                int nchunk = Math.Min(Math.Max(1, Environment.ProcessorCount), Math.Max(1, rows / 24));
+                if (nchunk > rows) nchunk = rows;
+                int per = (rows + nchunk - 1) / nchunk;
+                var tasks = new System.Threading.Tasks.Task[nchunk];
+                for (int ci = 0; ci < nchunk; ci++)
+                {
+                    int a0 = y0 + ci * per, b0 = Math.Min(y1 + 1, a0 + per);
+                    if (a0 >= b0) { tasks[ci] = null; continue; }
+                    int ca = a0, cb = b0, cx0 = x0, cx1 = x1;
+                    tasks[ci] = System.Threading.Tasks.Task.Factory.StartNew(() => { unsafe { CompositeRange((byte*)p1, (byte*)p2, (byte*)p3, stride, ca, cb, cx0, cx1, rowColor); } });
+                }
+                for (int ci = 0; ci < nchunk; ci++) if (tasks[ci] != null) tasks[ci].Wait();
+            }
         }
         finally
         {
@@ -7140,6 +7303,50 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
         }
     }
     // 布局用：按 zoom 把位图等比放大（返回的可能是一张新图，owned=true 时要 Disposable）
+    // 预乘 BGRA 直接双线性缩放：GDI+ 缩 747×834 要 12ms，这里按行并行 2~3ms。
+    // 预乘空间里做线性插值本身就是正确的 alpha 混合，不需要先反预乘再预乘，
+    // 顺带把原来那两次全图逐像素变换也省掉了。
+    // 固定 4 路：默认并行度会用满 16 个核，每帧唤醒十几个线程做 2ms 的活，
+    // 线程池反复唤醒/回收本身就是抖动源，低配机器上比串行还难受。
+    static readonly System.Threading.Tasks.ParallelOptions ScaleOpt = new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = 4 };
+    static unsafe void FastScaleInto(Bitmap src, Bitmap dst)
+    {
+        var s = src.LockBits(new Rectangle(0, 0, src.Width, src.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        var d = dst.LockBits(new Rectangle(0, 0, dst.Width, dst.Height), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            int sw = src.Width, sh = src.Height, dw = dst.Width, dh = dst.Height;
+            IntPtr sp = s.Scan0, dp0 = d.Scan0;
+            int ss = s.Stride, dstride = d.Stride;
+            double rx = (double)sw / dw, ry = (double)sh / dh;
+            System.Threading.Tasks.Parallel.For(0, dh, ScaleOpt, y =>
+            {
+                byte* dp = (byte*)dp0 + (long)y * dstride;
+                double fy = (y + 0.5) * ry - 0.5;
+                int y0 = (int)Math.Floor(fy); double wy = fy - y0;
+                if (y0 < 0) { y0 = 0; wy = 0; }
+                int y1 = y0 + 1 >= sh ? sh - 1 : y0 + 1;
+                byte* r0 = (byte*)sp + (long)y0 * ss;
+                byte* r1 = (byte*)sp + (long)y1 * ss;
+                for (int x = 0; x < dw; x++)
+                {
+                    double fx = (x + 0.5) * rx - 0.5;
+                    int x0 = (int)Math.Floor(fx); double wx = fx - x0;
+                    if (x0 < 0) { x0 = 0; wx = 0; }
+                    int x1 = x0 + 1 >= sw ? sw - 1 : x0 + 1;
+                    int i0 = x0 << 2, i1 = x1 << 2;
+                    for (int c = 0; c < 4; c++)
+                    {
+                        double a = r0[i0 + c] + (r0[i1 + c] - r0[i0 + c]) * wx;
+                        double b = r1[i0 + c] + (r1[i1 + c] - r1[i0 + c]) * wx;
+                        dp[(x << 2) + c] = (byte)(a + (b - a) * wy + 0.5);
+                    }
+                }
+            });
+        }
+        finally { src.UnlockBits(s); dst.UnlockBits(d); }
+    }
+
     public static Bitmap LayoutBitmap(Bitmap bmp, string lk, bool withFrame, out bool owned)
     {
         owned = false;
@@ -7149,25 +7356,10 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
         if (z != 100 && baseW > 0 && baseH > 0)
         {
             int nw = Math.Max(1, baseW * z / 100), nh = Math.Max(1, baseH * z / 100);
-            var straight = new Bitmap(baseW, baseH, PixelFormat.Format32bppArgb);
-            using (var g0 = Graphics.FromImage(straight))
-            {
-                g0.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;
-                g0.DrawImage(bmp, new Rectangle(0, 0, baseW, baseH));
-            }
-            Unpremultiply(straight);
             var big = new Bitmap(nw, nh, PixelFormat.Format32bppArgb);
-            using (var g = Graphics.FromImage(big))
-            {
-                g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
-                g.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;
-                g.DrawImage(straight, new Rectangle(0, 0, nw, nh));
-            }
-            straight.Dispose();
-            if (withFrame) DrawLayoutFrame(big, lk);
-            Premultiply(big);
-            outp = big;
+            FastScaleInto(bmp, big);
+            if (withFrame) { var f = new Bitmap(nw, nh, PixelFormat.Format32bppArgb); using (var g0 = Graphics.FromImage(f)) { g0.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy; g0.DrawImage(big, new Rectangle(0, 0, nw, nh)); } big.Dispose(); Unpremultiply(f); DrawLayoutFrame(f, lk); Premultiply(f); outp = f; }
+            else outp = big;
             owned = true;
         }
         else if (withFrame)
@@ -7238,26 +7430,53 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
         catch { }
     }
 
+    // 预乘/反预乘查表：原来每像素两次整数除法，747×834 一帧要算 120 万次，
+// 是 LayoutBitmap 那 16ms 里的大头。改成 256×256 查表 + 按行并行，结果逐字节一致。
+    static readonly byte[] _unMulTab = BuildUnMulTab();
+    static readonly byte[] _preMulTab = BuildPreMulTab();
+
+    static byte[] BuildUnMulTab()
+    {
+        var t = new byte[65536];
+        for (int a = 0; a < 256; a++)
+            for (int v = 0; v < 256; v++)
+                t[(a << 8) | v] = a == 0 ? (byte)0 : (byte)Math.Min(255, v * 255 / a);
+        return t;
+    }
+
+    static byte[] BuildPreMulTab()
+    {
+        var t = new byte[65536];
+        for (int a = 0; a < 256; a++)
+            for (int v = 0; v < 256; v++)
+                t[(a << 8) | v] = (byte)(v * a / 255);
+        return t;
+    }
+
     static void Unpremultiply(Bitmap bmp)
     {
         var rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
         var data = bmp.LockBits(rect, ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
         try
         {
-            unsafe
+            IntPtr scan = data.Scan0;
+            int stride = data.Stride, wpx = bmp.Width, hpx = bmp.Height;
+            var tab = _unMulTab;
+            System.Threading.Tasks.Parallel.For(0, hpx, y =>
             {
-                byte* p = (byte*)data.Scan0;
-                int n = data.Stride * bmp.Height;
-                for (int i = 0; i < n; i += 4)
+                unsafe
                 {
-                    byte a = p[i + 3];
-                    if (a == 0) { p[i] = p[i + 1] = p[i + 2] = 0; continue; }
-                    if (a == 255) continue;
-                    p[i] = (byte)Math.Min(255, p[i] * 255 / a);
-                    p[i + 1] = (byte)Math.Min(255, p[i + 1] * 255 / a);
-                    p[i + 2] = (byte)Math.Min(255, p[i + 2] * 255 / a);
+                    byte* p = (byte*)scan + (long)y * stride;
+                    for (int x = 0; x < wpx; x++, p += 4)
+                    {
+                        byte a = p[3];
+                        if (a == 0) { p[0] = p[1] = p[2] = 0; continue; }
+                        if (a == 255) continue;
+                        int k = a << 8;
+                        p[0] = tab[k | p[0]]; p[1] = tab[k | p[1]]; p[2] = tab[k | p[2]];
+                    }
                 }
-            }
+            });
         }
         finally { bmp.UnlockBits(data); }
     }
@@ -7268,19 +7487,23 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
         var data = bmp.LockBits(rect, ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
         try
         {
-            unsafe
+            IntPtr scan = data.Scan0;
+            int stride = data.Stride, wpx = bmp.Width, hpx = bmp.Height;
+            var tab = _preMulTab;
+            System.Threading.Tasks.Parallel.For(0, hpx, y =>
             {
-                byte* p = (byte*)data.Scan0;
-                int n = data.Stride * bmp.Height;
-                for (int i = 0; i < n; i += 4)
+                unsafe
                 {
-                    byte a = p[i + 3];
-                    if (a == 0) { p[i] = p[i + 1] = p[i + 2] = 0; continue; }
-                    p[i] = (byte)(p[i] * a / 255);
-                    p[i + 1] = (byte)(p[i + 1] * a / 255);
-                    p[i + 2] = (byte)(p[i + 2] * a / 255);
+                    byte* p = (byte*)scan + (long)y * stride;
+                    for (int x = 0; x < wpx; x++, p += 4)
+                    {
+                        byte a = p[3];
+                        if (a == 0) { p[0] = p[1] = p[2] = 0; continue; }
+                        int k = a << 8;
+                        p[0] = tab[k | p[0]]; p[1] = tab[k | p[1]]; p[2] = tab[k | p[2]];
+                    }
                 }
-            }
+            });
         }
         finally { bmp.UnlockBits(data); }
     }
@@ -7298,8 +7521,72 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
 
 // ---------------- 右侧滚动歌词 HUD ----------------
 
+static class D2DText
+{
+    [DllImport("d2d_text.dll", CallingConvention = CallingConvention.StdCall, CharSet = CharSet.Unicode)]
+    public static extern int DT_Init(int w, int h, int useHw);
+    [DllImport("d2d_text.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern void DT_Shutdown();
+    [DllImport("d2d_text.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern void DT_Begin();
+    [DllImport("d2d_text.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern void DT_ClipPush(float top, float bottom);
+    [DllImport("d2d_text.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern void DT_ClipPop();
+    [DllImport("d2d_text.dll", CallingConvention = CallingConvention.StdCall, CharSet = CharSet.Unicode)]
+    public static extern void DT_Text(string text, float x, float y, float size, uint argb, float stroke, float rowH);
+    [DllImport("d2d_text.dll", CallingConvention = CallingConvention.StdCall, CharSet = CharSet.Unicode)]
+    public static extern void DT_Text2(string text, float x, float y, float size, uint argb, float stroke, float rowH, float ys);
+    [DllImport("d2d_text.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern int DT_End();
+    [DllImport("d2d_text.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern IntPtr DT_Bits();
+    [DllImport("d2d_text.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern int DT_Stride();
+}
+
+// 普通字幕（电台/播客主条）的 D2D 后端：直接出带描边的彩色字，
+// 不再走「白字遮罩 + 描边遮罩 + 颜色层」三层合成——两层合成必然对不齐，会出黑边
+static class D2DSub
+{
+    [DllImport("d2d_sub.dll", CallingConvention = CallingConvention.StdCall, CharSet = CharSet.Unicode)]
+    public static extern int DT_Init(int w, int h, int useHw);
+    [DllImport("d2d_sub.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern int DT_Resize(int w, int h);
+    [DllImport("d2d_sub.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern void DT_Begin();
+    [DllImport("d2d_sub.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern void DT_ClipBox(float left, float top, float right, float bottom);
+    [DllImport("d2d_sub.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern void DT_ClipPop();
+    [DllImport("d2d_sub.dll", CallingConvention = CallingConvention.StdCall, CharSet = CharSet.Unicode)]
+    public static extern void DT_Text3(string text, float x, float y, float size, uint argb, float stroke, uint strokeArgb, float rowH, float ys);
+    [DllImport("d2d_sub.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern int DT_End();
+    [DllImport("d2d_sub.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern IntPtr DT_Bits();
+    [DllImport("d2d_sub.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern int DT_Stride();
+}
+
 class MusicHud : Form
 {
+    // ---- D2D 直出实验（--d2d）：文字交给 Direct2D 画，其余逻辑不变 ----
+    static readonly bool UseD2D = Array.IndexOf(Environment.GetCommandLineArgs(), "--d2dsub") >= 0;   // 主条 D2D：GPU 满载时回读 20~50ms，默认不用
+    static bool forceGdi;   // 动画期间强制走 GDI+（D2D 分支只入队，不落遮罩图）
+    // 歌词的 D2D 默认关闭：游戏占满 GPU 时 EndDraw 回读被拖到 50~190ms（空载才 4.7ms），
+    // 而 GDI+ 三层合成稳定 25ms 且是纯 CPU。想测 D2D 加 --d2dlyric。
+    static readonly bool UseD2DLyric = Array.IndexOf(Environment.GetCommandLineArgs(), "--d2dlyric") >= 0;
+    struct DTxt { public string T; public float X, Y, Sz, Ring, H, Ys; public uint Argb; public bool Soft; public float W; }
+    struct DLine { public RectangleF R; public Color C; }
+    struct DTick { public Bitmap Bmp; public float X, Y, Off, Pad; public RectangleF Clip; public Color C; }
+    readonly List<DTxt> dtxt = new List<DTxt>();
+    readonly List<DLine> dline = new List<DLine>();
+    readonly List<DTick> dtick = new List<DTick>();
+    bool inSoftPass;
+    float clipSoftTop, clipSoftBottom;
+    static int d2dW, d2dH; static bool d2dReady;
+
     float scale = 1f;
     MusicInfo cur;
     public Dictionary<string, object> realMusic;   // 最近一次「真实」快照（布局/设置里的演示不算），退出布局时拿回来
@@ -7308,6 +7595,11 @@ class MusicHud : Form
     long setUs;
     long animStartUs;
     bool animating;
+    bool curIsHeld;   // 间奏时「本句」其实是被 hold 住的上句：走同一条绘制路径，只是不上主色
+    int cueLogTick;
+    bool heldInPrev;  // 间奏：刚唱完那句挂在上句位置，本句留空
+int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧亮着的三行对象：间奏时 Cues 只回传窗口（实测 Count=2 且内容滚动），只能靠它们接住
+    string lastSongId = "";   // 上一首的 audio_id：切歌时把上面那几个邻居缓存清掉，免得串到上一首
     string loggedTitle = "";
     string hiddenOwnTitle = "";
     bool visibleOn = true;
@@ -7549,6 +7841,14 @@ class MusicHud : Form
         return tot > 0 ? 2f * hit / tot : 0f;
     }
 
+    // DComp 模式：仅当启动参数带 --dcomp 才启用，初始化失败自动退回 ULW
+    static readonly bool UseDComp = Array.IndexOf(Environment.GetCommandLineArgs(), "--dcomp") >= 0;
+    static IntPtr dcCtx = IntPtr.Zero;
+    static bool dcTried;
+    static int dcW, dcH;
+    static long dcMemUs, dcSubUs, dcBlUs;
+    static int dcStatN;
+
     public MusicHud()
     {
         scale = Style.K(LAYOUT_KEY);
@@ -7572,7 +7872,9 @@ class MusicHud : Form
         get
         {
             var cp = base.CreateParams;
-            cp.ExStyle |= Win32.WS_EX_LAYERED | Win32.WS_EX_TRANSPARENT | Win32.WS_EX_TOOLWINDOW;
+            cp.ExStyle |= Win32.WS_EX_TRANSPARENT | Win32.WS_EX_TOOLWINDOW;
+            if (UseDComp) cp.ExStyle |= 0x00200000;   // WS_EX_NOREDIRECTIONBITMAP：DComp 自己出图
+            else cp.ExStyle |= Win32.WS_EX_LAYERED;
             return cp;
         }
     }
@@ -7667,6 +7969,14 @@ class MusicHud : Form
     // 接 worker 的 music 快照；null 表示本首歌结束/失配
     public void SetMusic(Dictionary<string, object> d, bool preview = false)
     {
+        // 手里已经有真实歌词时，F5 布局 / F6 演示的假歌不要盖上去：
+        // 演示那边每 2.6 秒换一首，引擎 0.25 秒推一次真实快照，两边互相刷，面板会一直跳。
+        // 直接按真实快照走，面板本身已经由 PreviewMusic 摆出来了，位置照样能调。
+        if (preview && realMusic != null)
+        {
+            d = realMusic;
+            preview = false;
+        }
         // 演示（自由布局/设置预览）不能覆盖真实快照，否则退出布局就被清空了
         if (!preview) realMusic = d;
         var m = MusicInfo.From(d);
@@ -7714,13 +8024,28 @@ class MusicHud : Form
         }
         SongActive = m.Cues.Count > 0;
         RebuildLyricTexts(m);
+        // 引擎每 0.25 秒推一次快照：同一句挂着的几秒里内容、位置都没变，以前照样整车重画
+        // 再提交一次 UpdateLayeredWindow（等 DWM 14~15ms），纯粹是白烧。
+        string prevLine = cur != null && cur.CurrentIndex >= 0 && cur.CurrentIndex < cur.Cues.Count
+                          ? CueZh(cur.Cues[cur.CurrentIndex]) : "";
+        bool titleChanged = cur == null || cur.Title != m.Title;
         bool changed = cur == null || cur.CurrentIndex != m.CurrentIndex
-                       || cur.Title != m.Title || cur.Cues.Count != m.Cues.Count;
-        if (cur == null || cur.Title != m.Title) ApplyStyle();
+                       || titleChanged || cur.Cues.Count != m.Cues.Count;
+        if (titleChanged) ApplyStyle();
+        // 换歌：上一首的上下句缓存必须清，否则新歌第一句会顶着上一首的最后两句
+        if ((m.AudioId ?? "") != lastSongId)
+        {
+            lastSongId = m.AudioId ?? "";
+            lastHeld = lastPrev = lastPrev2 = lastNext = null;
+            lastK = -1;
+        }
         cur = m;
         // 分页用的平滑时钟：快照里的 position 是这一帧的位置，本地按时间往后推，
         // 这样句内翻页才跟得上唱到哪（快照间隔内不至于停在上一页）
-        posAnchorUs = Worker.NowUs(); posAnchorSong = m.AudioId ?? ""; posAnchorPos = m.Position; lastPageIdx = -1;
+        posAnchorUs = Worker.NowUs(); posAnchorSong = m.AudioId ?? ""; posAnchorPos = m.Position;
+        // 换句才重算页码。以前每个快照都把 lastPageIdx 置 -1，Tick 的 100ms 检查
+        // 每次都当成「翻页了」，条件渲染等于白做，每 0.25 秒照样整车重画一次
+        if (changed) lastPageIdx = -1;
         UpdateExtraRow();
         setUs = Worker.NowUs();
         if (changed)
@@ -7730,10 +8055,13 @@ class MusicHud : Form
             // 看起来就是滚到一半突然加速/回头
             animD = (slotContentH > 1f ? slotContentH : 0f) + GapPx;
             animStartUs = setUs;
-            animating = true;
-            try { if (tmr != null) tmr.Interval = 33; } catch { }
+            animating = m.CurrentIndex >= 0;   // 进间奏（-1）不滚，只重渲染
+            try { if (tmr != null) tmr.Interval = animating ? 16 : 33; } catch { }
         }
-        Render();
+        // 只有「换句 / 改标题 / 当前句文本变了」才重画；其余快照直接丢掉
+        if (changed) PostRender();
+        else if (m.CurrentIndex >= 0 && m.CurrentIndex < m.Cues.Count
+                 && CueZh(m.Cues[m.CurrentIndex]) != prevLine) PostRender();
     }
     // 播放位置：快照值 + 距那次快照的本地时长（最多补 2 秒，暂停时不至于跑飞）
     double PosNow()
@@ -7824,12 +8152,33 @@ class MusicHud : Form
         return (s ?? "").Trim();
     }
 
+    // 是不是「同一句」。只比文本会把副歌判错：同一句连唱三遍在时间轴上是三条不同的 cue，
+    // 按文本去重等于把真实的上下句藏掉，屏幕上就只剩一句、上下全空。
+    // 只有这两种情况才当同一句：
+    //   ① 同一句被重复推了几次——两条 cue 的时间段大体重合（重叠超过较短那条的六成）
+    //   ② 整首只有两三句实词的曲子——同一句隔二十几秒才再出现（间隔 > 20 秒），那不是这一句的邻居
+    // 副歌一句接一句（首尾相接、最多因识别误差重几百毫秒）一律保留。
+    static bool SameLine(MusicCue a, MusicCue b)
+    {
+        if (a == null || b == null) return false;
+        if (a.Index >= 0 && a.Index == b.Index) return true;
+        if (string.CompareOrdinal(CueZh(a), CueZh(b)) != 0) return false;
+        double overlap = Math.Min(a.End, b.End) - Math.Max(a.Start, b.Start);
+        double dur = Math.Min(a.End - a.Start, b.End - b.Start);
+        if (dur < 0.5) dur = 0.5;
+        if (overlap > Math.Max(0.9, dur * 0.6)) return true;
+        double gap = a.Start >= b.End ? a.Start - b.End : (b.Start >= a.End ? b.Start - a.End : 0);
+        return gap > 20.0;
+    }
+
     public void ForceRender() { Render(); }
 
     // 渲染搬到后台线程：UpdateLayeredWindow 一次要 14~15ms（等 DWM 合成），
     // 以前这在 UI 线程里跑，一帧就堵住消息循环 15ms，鼠标消息全排在后面 = 卡。
     // 现在 UI 线程只负责把「该重画了」丢出去，渲染和上传都在线程池里做。
     int rendering;
+    string prevRowKey, prevRowText;   // 上句槽位的固定文本（换句/换宽度才重算）
+    string prev2RowKey, prev2RowText; // 滚动时滑出的上上句
     static long tR;   // 帧起始时间戳（日志已撤，Render 里还在用）
     readonly object renderLock = new object();   // 后台渲染和 SetMusic/ApplyStyle 里的直接渲染互斥
     void PostRender()
@@ -7869,8 +8218,8 @@ class MusicHud : Form
         }
         if (animating)
         {
-            if (now - animStartUs >= 440000) { animating = false; if (tmr != null) tmr.Interval = 120; }
-            else if (tmr != null && tmr.Interval != 33) tmr.Interval = 33;   // 动画 30fps：滚动看着没差别，CPU 省一半
+            if (now - animStartUs >= 320000) { animating = false; if (tmr != null) tmr.Interval = 120; }
+            else if (tmr != null && tmr.Interval != 16) tmr.Interval = 16;   // 动画 30fps：滚动看着没差别，CPU 省一半
             PostRender();
             return;
         }
@@ -7881,9 +8230,38 @@ class MusicHud : Form
         {
             lastPgCheckUs = now;
             int pg = CurrentPageIdx();
-            if (pg != lastPageIdx) { lastPageIdx = pg; Render(); }
+            if (pg != lastPageIdx) { lastPageIdx = pg; PostRender(); }
         }
         if (tmr != null) tmr.Interval = enTickering ? 33 : 120;
+    }
+
+    // ── 渲染耗时探针 ──
+    // 每 60 帧（约 2 秒动画）往 perf-render.log 写一行平均值，用来判断卡顿出在哪一段：
+    // draw = 排版/贴行图，comp = 逐像素合成，veil = 边缘遮罩，ulw = UpdateLayeredWindow 上传。
+    static readonly long[] _pf = new long[6];
+    static int _pfn;
+    static readonly object _pfLock = new object();
+    static void PerfLog(long draw, long comp, long veil, long ulw, long total, bool anim)
+    {
+        lock (_pfLock)
+        {
+            _pf[0] += draw; _pf[1] += comp; _pf[2] += veil; _pf[3] += ulw; _pf[4] += total;
+            if (anim) _pf[5]++;
+            _pfn++;
+            if (_pfn < 60) return;
+            try
+            {
+                string line = string.Format(CultureInfo.InvariantCulture,
+                    "{0:HH:mm:ss} n={1} anim={2} draw={3:F2} comp={4:F2} veil={5:F2} ulw={6:F2} total={7:F2}",
+                    DateTime.Now, _pfn, _pf[5],
+                    _pf[0] / 1000.0 / _pfn, _pf[1] / 1000.0 / _pfn, _pf[2] / 1000.0 / _pfn,
+                    _pf[3] / 1000.0 / _pfn, _pf[4] / 1000.0 / _pfn);
+                File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "perf-render.log"), line + Environment.NewLine);
+            }
+            catch { }
+            _pf[0] = _pf[1] = _pf[2] = _pf[3] = _pf[4] = _pf[5] = 0;
+            _pfn = 0;
+        }
     }
 
     Bitmap bufFill, bufOut, bufDst;
@@ -7907,6 +8285,7 @@ class MusicHud : Form
         {
         rcCount++;
         tR = Worker.NowUs();
+        long pt0 = tR, pt1 = 0, pt2 = 0, pt3 = 0, pt4 = 0;   // 性能探针：绘制/合成/遮罩/上传 四段
         if (!IsHandleCreated) return;
         int w = logW > 0 ? logW : Width, h = logH > 0 ? logH : Height;
         // 三张中间位图复用：之前每帧 new 三张 w×h 的 32bpp 图（滚动时每秒 60 帧），
@@ -7917,6 +8296,7 @@ class MusicHud : Form
         {
             var rects = new List<RectangleF>();
             var cols = new List<Color>();
+            forceGdi = animating;   // 滚动/换句期间走 GDI+，静止交给 D2D
 
             using (var g = Graphics.FromImage(maskFill))
             using (var go = Graphics.FromImage(maskOut))
@@ -7933,7 +8313,14 @@ class MusicHud : Form
                     Draw(g, go, rects, cols, w, h, false);   // 标题/歌手/分隔线/当前句压在上面
                 }
             }
-            Hud.CompositeRows(maskFill, maskOut, outbmp, rects, cols);
+            pt1 = Worker.NowUs();
+            // 换句/滚动那 300ms 内每帧参数都在变，D2D 缓存命中不了，只能重画重回读；
+            // 而这一段正是游戏里 comp 涨到 20~216ms 的时候。动画期间退回 GDI+ 三层合成
+            // （纯 CPU，约 2ms，不排队 GPU），静止后再交给 D2D——静止帧有签名缓存，连回读都省。
+            bool d2dOk = UseD2DLyric && !forceGdi;
+            if (!(d2dOk && RenderD2D(w, h, outbmp)))
+                Hud.CompositeRows(maskFill, maskOut, outbmp, rects, cols);
+            pt2 = Worker.NowUs();
             if (visibleOn && (Style.MusicOn || Hud.MusicPreviewOn) && cur != null)
             {
                 // 原生 contrastBounds：竖着只圈到歌词内容那一条（上下各 +18），横着一直铺到屏幕外缘
@@ -7952,6 +8339,7 @@ class MusicHud : Form
                                 leftSide ? 2 : 1, scale, sa, sb,
                                 Math.Max(Style.MusicAlpha, Math.Max(Style.MusicPrevAlpha, Style.MusicTitleAlpha)) / 100f);
             }
+            pt3 = Worker.NowUs();
             if (DumpNext)
             {
                 DumpNext = false;
@@ -7959,8 +8347,177 @@ class MusicHud : Form
                 catch { }
             }
             Apply(outbmp);
+            pt4 = Worker.NowUs();
+            PerfLog(pt1 - pt0, pt2 - pt1, pt3 - pt2, pt4 - pt3, pt4 - pt0, animating);
         }
         }
+    }
+
+    static int d2dDrawCount;
+    // D2D 输出缓存：签名不变时整块复用上一帧像素（约 3 MB，一次 memcpy），不再走 D2D
+    static byte[] d2dCacheBuf; static int d2dCacheStride, d2dCacheW, d2dCacheH;
+    static ulong d2dCacheSig; static bool d2dCacheValid;
+    static ulong sigAcc;
+    static void SigU(uint v) { sigAcc = (sigAcc ^ v) * 1099511628211UL; }
+    static unsafe void SigF(float f) { SigU(*(uint*)&f); }
+    static void SigS(string s)
+    {
+        if (s == null) { SigU(0xFFFFFFFFu); return; }
+        SigU((uint)s.Length);
+        for (int i = 0; i < s.Length; i++) SigU(s[i]);
+    }
+    // D2D 直出：文字部分全交给 Direct2D，画完回读一次，再补上 GDI+ 专属的分隔线和跑马灯
+    // D2D 目标是预乘 alpha：传未预乘色会被二次压暗（间奏灰色看着比英文暗一截）
+    static uint Premul(uint c) { uint a = (c >> 24) & 255; if (a == 255) return c; uint r = ((c >> 16) & 255) * a / 255, g = ((c >> 8) & 255) * a / 255, b = (c & 255) * a / 255; return (a << 24) | (r << 16) | (g << 8) | b; }
+    unsafe bool RenderD2D(int w, int h, Bitmap outbmp)
+    {
+        if (dtxt.Count == 0 && dtick.Count == 0 && dline.Count == 0) return false;
+        if (!d2dReady || d2dW != w || d2dH != h)
+        {
+            d2dReady = D2DText.DT_Init(w, h, 1) == 1;
+            d2dW = w; d2dH = h;
+            if (!d2dReady) { Hud.Log("[D2D] init failed"); return false; }
+            Hud.Log("[D2D] init ok " + w + "x" + h);
+        }
+        // ---- 输出签名：把这一帧所有会进像素的输入折成一个 64 位哈希 ----
+        sigAcc = 1469598103934665603UL;
+        SigU((uint)w); SigU((uint)h);
+        SigF(clipSoftTop); SigF(clipSoftBottom);
+        SigU((uint)dtxt.Count);
+        for (int i2 = 0; i2 < dtxt.Count; i2++)
+        {
+            var d2 = dtxt[i2];
+            SigS(d2.T); SigF(d2.X); SigF(d2.Y); SigF(d2.Sz); SigF(d2.Ring); SigF(d2.H); SigF(d2.Ys);
+            SigU(d2.Argb); SigU(d2.Soft ? 1u : 0u);
+        }
+        SigU((uint)dline.Count);
+        for (int i2 = 0; i2 < dline.Count; i2++)
+        {
+            var r2 = dline[i2].R;
+            SigF(r2.X); SigF(r2.Y); SigF(r2.Width); SigF(r2.Height); SigU((uint)dline[i2].C.ToArgb());
+        }
+        SigU((uint)dtick.Count);
+        for (int i2 = 0; i2 < dtick.Count; i2++)
+        {
+            var k2 = dtick[i2];
+            SigF(k2.X); SigF(k2.Y); SigF(k2.Off); SigF(k2.Pad);
+            SigF(k2.Clip.X); SigF(k2.Clip.Y); SigF(k2.Clip.Width); SigF(k2.Clip.Height);
+            SigU((uint)k2.C.ToArgb());
+            // 不要读 Bmp.Width/Height：跑马灯位图换句时会被释放，访问属性会抛“参数无效”
+            SigU(k2.Bmp == null ? 0u : (uint)System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(k2.Bmp));
+        }
+        ulong sig = sigAcc;
+        // 静止帧参数一字不差：直接复用上一帧已含叠加层的成品像素，完全绕开 D2D 和 GPU 回读
+        if (d2dCacheValid && d2dCacheSig == sig && d2dCacheW == w && d2dCacheH == h && d2dCacheBuf != null)
+        {
+            try
+            {
+            var dc = outbmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                if (dc.Stride == d2dCacheStride)
+                    Marshal.Copy(d2dCacheBuf, 0, dc.Scan0, d2dCacheStride * h);
+                else
+                    for (int y2 = 0; y2 < h; y2++)
+                        Marshal.Copy(d2dCacheBuf, y2 * d2dCacheStride, dc.Scan0 + y2 * dc.Stride, Math.Min(dc.Stride, d2dCacheStride));
+            }
+            finally { outbmp.UnlockBits(dc); }
+            d2dDrawCount++;
+            return true;
+            }
+            catch (Exception exC) { d2dCacheValid = false; Hud.Log("[D2D] cache hit failed: " + exC.Message); }
+        }
+        long t0 = Worker.NowUs();
+        D2DText.DT_Begin();
+        bool anySoft = false;
+        for (int i = 0; i < dtxt.Count; i++) if (dtxt[i].Soft) { anySoft = true; break; }
+        if (anySoft) D2DText.DT_ClipPush(clipSoftTop, clipSoftBottom);
+        for (int i = 0; i < dtxt.Count; i++)
+        {
+            var d = dtxt[i];
+            if (d.Soft) D2DText.DT_Text2(d.T, d.X, d.Y, d.Sz, d.Argb, d.Ring, d.H, d.Ys);
+        }
+        if (anySoft) D2DText.DT_ClipPop();
+        for (int i = 0; i < dtxt.Count; i++)
+        {
+            var d = dtxt[i];
+            if (!d.Soft) D2DText.DT_Text2(d.T, d.X, d.Y, d.Sz, d.Argb, d.Ring, d.H, d.Ys);
+        }
+        long t1 = Worker.NowUs();
+        if (D2DText.DT_End() != 1) { Hud.Log("[D2D] end failed"); return false; }
+        long t2 = Worker.NowUs();
+        int stride = D2DText.DT_Stride();
+        IntPtr src = D2DText.DT_Bits();
+        var data = outbmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            if (data.Stride == w * 4)
+                Buffer.MemoryCopy((void*)src, (void*)data.Scan0, (long)w * 4 * h, (long)w * 4 * h);
+            else
+                for (int y = 0; y < h; y++)
+                    Buffer.MemoryCopy((void*)(src + y * stride), (void*)(data.Scan0 + y * data.Stride), w * 4, w * 4);
+        }
+        finally { outbmp.UnlockBits(data); }
+        long t3 = Worker.NowUs();
+        if (dline.Count > 0 || dtick.Count > 0)
+        {
+            using (var gOut = Graphics.FromImage(outbmp))
+            {
+                gOut.SmoothingMode = SmoothingMode.AntiAlias;
+                foreach (var l in dline)
+                    using (var b = new SolidBrush(l.C)) gOut.FillRectangle(b, l.R);
+                foreach (var t in dtick)
+                {
+                    if (t.Bmp == null) continue;
+                    var st = gOut.Save();
+                    if (t.Clip.Width > 1 && t.Clip.Height > 1) gOut.SetClip(t.Clip);
+                    var ia = new ImageAttributes();
+                    var cm = new ColorMatrix(new float[][]
+                    {
+                        new float[]{ t.C.R / 255f * (t.C.A / 255f), 0, 0, 0, 0 },
+                        new float[]{ 0, t.C.G / 255f * (t.C.A / 255f), 0, 0, 0 },
+                        new float[]{ 0, 0, t.C.B / 255f * (t.C.A / 255f), 0, 0 },
+                        new float[]{ 0, 0, 0, t.C.A / 255f, 0 },
+                        new float[]{ 0, 0, 0, 0, 1 }
+                    });
+                    ia.SetColorMatrix(cm);
+                    gOut.DrawImage(t.Bmp, new Rectangle((int)Math.Round(t.X), (int)Math.Round(t.Y), t.Bmp.Width, t.Bmp.Height),
+                                   0, 0, t.Bmp.Width, t.Bmp.Height, GraphicsUnit.Pixel, ia);
+                    ia.Dispose();
+                    gOut.Restore(st);
+                }
+            }
+        }
+        // 把「已含叠加层」的成品像素存一份，供签名未变的静止帧整块复用
+        {
+            try
+            {
+            var cd = outbmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                if (d2dCacheBuf == null || d2dCacheStride != cd.Stride || d2dCacheBuf.Length != cd.Stride * h)
+                {
+                    d2dCacheBuf = new byte[cd.Stride * h];
+                    d2dCacheStride = cd.Stride;
+                }
+                Marshal.Copy(cd.Scan0, d2dCacheBuf, 0, cd.Stride * h);
+            }
+            finally { outbmp.UnlockBits(cd); }
+            d2dCacheW = w; d2dCacheH = h; d2dCacheSig = sig; d2dCacheValid = true;
+            }
+            catch (Exception exW) { d2dCacheValid = false; Hud.Log("[D2D] cache store failed: " + exW.Message); }
+        }
+        d2dDrawCount++;
+        if ((d2dDrawCount % 60) == 0)
+        {
+            int ns = 0; float sy = -1f; string st = "";
+            for (int i = 0; i < dtxt.Count; i++) if (dtxt[i].Soft) { ns++; if (sy < 0) { sy = dtxt[i].Y; st = dtxt[i].T; } }
+            if (st.Length > 14) st = st.Substring(0, 14);
+            Hud.Log(string.Format("[D2D] rows={0} soft={8} sy={9:0} st={12} clip={10:0}-{11:0} tick={1} line={2} text={3:0.00}ms copy={4:0.00}ms overlay={5:0.00}ms {6}x{7}",
+                dtxt.Count, dtick.Count, dline.Count, (t1 - t0) / 1000.0, (t2 - t1) / 1000.0, (t3 - t2) / 1000.0, w, h,
+                ns, sy, clipSoftTop, clipSoftBottom, st));
+        }
+        return true;
     }
 
     static string Show(MusicCue c)
@@ -7978,6 +8535,7 @@ class MusicHud : Form
 
     void Draw(Graphics g, Graphics go, List<RectangleF> rects, List<Color> cols, int w, int h, bool softPass)
     {
+        inSoftPass = softPass;
         // 参数照原生 ui/RadioLyricsOverlay.qml：右对齐、同字号、靠字号比例和明暗分层
         float size = Math.Max(8, Style.MusicSize) * scale;
         Color main = Tint(Style.MusicColor, Style.MusicAlpha);                              // 本行歌词（单独设置）
@@ -8011,7 +8569,12 @@ class MusicHud : Form
             // 但提前量不能超过「上句静止时离线的距离」（0.12×字号 + 英文行高），否则上句本身就被削顶
             float early = Math.Min(8f * scale, 0.10f * size);
             float divBottom = size * 0.30f + hTitle + hArtist + 6 * scale + Math.Max(1.5f, 2f * scale) + early;
+            // 换句动画期间把裁切线往上放一整行：否则旧上句一离开原位就落到线外被硬切，
+            // 屏幕上看着就是「上句直接消失」。放宽后它能滑出去、边滑边淡掉，歌名/分隔线
+            // 在后面那遍画，会自然压住它。
+            if (animating) divBottom = 0f;   // 换句动画期间完全不裁：上句正在往上滑，裁一刀就把字横着切半截
             var crClip = new RectangleF(0, divBottom, w, Math.Max(1f, h - divBottom));
+            clipSoftTop = divBottom; clipSoftBottom = h;
             gsClipG = g.Save();
             gsClipGo = go.Save();
             g.SetClip(crClip, System.Drawing.Drawing2D.CombineMode.Intersect);
@@ -8035,6 +8598,7 @@ class MusicHud : Form
                 go.FillRectangle(lb, lr);
                 rects.Add(lr);
                 cols.Add(divC);
+                dline.Add(new DLine { R = lr, C = divC });
             }
         }
         y += hTitle + hArtist;
@@ -8042,26 +8606,70 @@ class MusicHud : Form
 
         int k = -1;
         for (int i = 0; i < cur.Cues.Count; i++) if (cur.Cues[i].Index == cur.CurrentIndex) k = i;
-        MusicCue prev = k > 0 ? cur.Cues[k - 1] : null;
-        MusicCue curc = k >= 0 ? cur.Cues[k] : null;
-        MusicCue next = (k >= 0 && k + 1 < cur.Cues.Count) ? cur.Cues[k + 1] : null;
-        // 字幕库里有不少曲子整首只有两三句实词：同一句「我确定」会在 97s、129s 各出现一次，
-        // 屏上就并排两条一模一样的字，看着像歌词对不上。上/下句和本句同文就不画；
-        // 下句离本句超过 12 秒也别提前预告（那是几十秒后的另一句，不是这一句的下一句）。
-        if (prev != null && curc != null && CueZh(prev) == CueZh(curc)) prev = null;
-        if (next != null && curc != null && (CueZh(next) == CueZh(curc) || next.Start - curc.End > 12.0)) next = null;
-        MusicCue held = null;   // 间奏时把刚唱完的那句留在原位，别让中间空出来
-        if (k < 0)
+        // 副歌连着重复同一句时，引擎回的 current_index 会和窗口里的 index 对不上（实测整段只回 1 条、
+        // index 对不上），按 index 找不到就被当成间奏、上下句一起清空。这里退回文本找：
+        // 窗口里哪条和上一帧的本句同文、且现在就唱到它，就认它。
+        if (k < 0 && lastHeld != null && cur.CurrentIndex >= 0)
         {
-            double pos = cur.Position;
+            double nowp = PosNow();
             for (int i = 0; i < cur.Cues.Count; i++)
             {
-                if (cur.Cues[i].End <= pos + 0.05) held = cur.Cues[i];
-                else { next = cur.Cues[i]; break; }
+                MusicCue cc = cur.Cues[i];
+                if (CueZh(cc) != CueZh(lastHeld)) continue;
+                if (cc.Start <= nowp + 1.0 && cc.End >= nowp - 1.0) { k = i; break; }
             }
-            prev = null;
+        }
+        MusicCue prev = k > 0 ? cur.Cues[k - 1] : null;
+        MusicCue prev2 = k > 1 ? cur.Cues[k - 2] : null;   // 滚动时从最上面滑出去的那一句
+        MusicCue curc = k >= 0 ? cur.Cues[k] : null;
+        MusicCue next = (k >= 0 && k + 1 < cur.Cues.Count) ? cur.Cues[k + 1] : null;
+        // 同文去重（判据见 SameLine）：副歌连唱三遍是三条不同的 cue，必须照常留着；
+        // 只有「同一句被重复推」和「隔二十几秒才再唱一次」才不画。下句离本句超过 12 秒也别预告。
+        if (SameLine(prev, curc)) prev = null;
+        if (SameLine(prev2, prev)) prev2 = null;
+        if (next != null && curc != null && (SameLine(next, curc) || (!curIsHeld && next.Start - curc.End > 12.0))) next = null;   // 间奏里下句可能隔很久，照样预告
+        MusicCue held = null;   // 间奏时把刚唱完的那句留在原位，别让中间空出来
+        int heldIdx = -1;   // held 在 Cues 里的下标（cur.Cues 可能每次重排，不能用引用比较）
+
+        if (k < 0)
+        {
+            // 间奏：Cues 只回传当前窗口（实测 Count=2 且内容还在滚动），按索引取句必然取错，
+            // 所以直接沿用上一帧亮着的那三行对象——内容、位置、折行全部原样，不做任何重排。
+            held = lastHeld;
+            heldIdx = -1;
+            prev = lastPrev;
+            prev2 = lastPrev2;
+            next = lastNext;
+        }
+        else
+        {
+            lastK = k;
+            lastHeld = curc;
+            // 缓存原始相邻句，不要缓「去重/12秒规则」清空后的 next，否则间奏里上下句都是空的。
+            // 窗口会缩到只剩本句一条（重复句段落实测 Count=1），这时取不到邻居，
+            // 不能把缓存清成 null——保留上一帧的，时间上接不上才丢。
+            if (k > 0) lastPrev = cur.Cues[k - 1];
+            if (k > 1) lastPrev2 = cur.Cues[k - 2];
+            if (k + 1 < cur.Cues.Count) lastNext = cur.Cues[k + 1];
+            if (lastPrev != null && curc != null && (lastPrev.End > curc.Start + 0.5 || curc.Start - lastPrev.End > 20.0)) lastPrev = null;
+            if (lastNext != null && curc != null && (lastNext.Start < curc.End - 0.5 || lastNext.Start - curc.End > 20.0)) lastNext = null;
+            if (lastPrev == null) lastPrev2 = null;
         }
 
+        curIsHeld = false;
+        if (curc == null && held != null)
+        {
+            // 间奏：刚唱完那句留在本句位置——原位、原折行、原字号，只把颜色降成普通色。
+            // 上/下句一并按下标补齐，三行结构与它当本句时一模一样，不塌、不跳。
+            curc = held;
+            curIsHeld = true;
+            if (prev == null && heldIdx > 0 && heldIdx - 1 < cur.Cues.Count) prev = cur.Cues[heldIdx - 1];
+            if (prev2 == null && prev != null && heldIdx > 1 && heldIdx - 2 < cur.Cues.Count) prev2 = cur.Cues[heldIdx - 2];
+            if (SameLine(prev, curc)) prev = null;
+            if (SameLine(prev2, prev)) prev2 = null;
+        }
+        if (k < 0 || (++cueLogTick % 120) == 0)
+            try { System.IO.File.AppendAllText(@"E:\xl\GtaSub\cue-debug.log", "CUE k=" + k + " n=" + cur.Cues.Count + " lk=" + lastK + " hIdx=" + heldIdx + " held=[" + (held == null ? "-" : CueZh(held)) + "] asCur=" + curIsHeld + " prev=[" + (prev == null ? "-" : CueZh(prev)) + "] next=[" + (next == null ? "-" : CueZh(next)) + "] cur=[" + (curc == null ? "-" : CueZh(curc)) + "] anim=" + animating + "\r\n"); } catch { }
         float extra = ExtraH;
         float curSlot = hZh + zhExtra * ExtraRowHeight + hEn + enExtra * EnRowHeight;
         float nbSize = size * 0.88f;         // 上下句比当前句略小，层次更像原生
@@ -8078,21 +8686,26 @@ class MusicHud : Form
         float pAnim = 1f;                                    // 1 = 已经停在正中
         if (animating)
         {
-            float p = (Worker.NowUs() - animStartUs) / 420000f;
+            float p = (Worker.NowUs() - animStartUs) / 300000f;
             if (p < 0) p = 0;
             if (p > 1) p = 1;
             // smootherstep：起步和收尾都更软，比 ease-out 二次方自然
             pAnim = p * p * p * (p * (p * 6f - 15f) + 10f);
         }
-        float phiP = -dphi * pAnim;
+        // 上句从「本句上方一格」继续往上滑出去（-dphi → -2dphi）。
+        // 原来写成 -dphi*pAnim（0 → -dphi），等于让上句从本句下方穿上来再停在上面，
+        // 途中会压过本句第一行被裁掉，看着就是「第二行挤进第一行又被切」。
+        float phiP = -dphi * pAnim;   // 上句从本句位置升到上方一格，终点就是静止态的位置，不会多走一段再弹回
         float phiC = dphi * (1f - pAnim);
         float phiN = dphi * (2f - pAnim);
         float rollPrev = Rup * ((float)Math.Sin(phiP) - (float)Math.Sin(-dphi));
         float rollMain = Rdn * (float)Math.Sin(phiC);
         float rollNext = Rdn * ((float)Math.Sin(phiN) - (float)Math.Sin(dphi));
-        float ysPrev = (float)Math.Cos(phiP);
-        float ysCur = (float)Math.Cos(phiC);
-        float ysNext = (float)Math.Cos(phiN);
+        // 上/下句的纵向弧缩放跟本句用同一套 cos(phi)，静止时正好等于设置弧度下的自然值，
+        // 否则上句是直的、本句是弯的，一眼就看出三行不在同一个弧上。
+        float ysPrev = (float)Math.Abs(Math.Cos(phiP));
+        float ysCur = (float)Math.Abs(Math.Cos(phiC));
+        float ysNext = (float)Math.Abs(Math.Cos(phiN));
 
         // 上句 → 当前句 → 下句
         // 注意：上/下句在 softPass 那一遍画（先画上下句、当前句压在上面），
@@ -8102,10 +8715,25 @@ class MusicHud : Form
         // 上句严格放在「本句上方一格」的位置，换句时和本句一起沿弧线转，三格间距相等才像滚轮
         if (softPass && prev != null)
         {
-            // 上句固定只占一行（超宽就截断加省略号）：折成两行的上句会顶到歌名那条线上被切掉，
-            // 还会把本句整体往下挤，换句时整块跟着跳。一行高度恒定，滚轮节距才稳。
+            // 上句固定只占一行（折成两行的上句会顶到歌名那条线上被切掉，
+            // 还会把本句整体往下挤，换句时整块跟着跳。一行高度恒定，滚轮节距才稳）。
+            // 但文本按「句子 + 宽度 + 最终字号」只算一次：滚动期间字号在变，原来每帧都按 psz
+            // 重新 OneLine 截断，既每帧白烧十几次 MeasureString，截断点还会跟着字号漂，
+            // 看着就像「上一句的第二行被拉上来、尾巴又挂个省略号」。
+            // 现在滚动期间只做缩放，不重排：文本永远是那句的第一行，不加省略号。
+            string pfull = Show(prev);
+            float pbase = size;   // 折行用本句字号，和它当「当前句」时的第一行完全一致
+            string pck = pfull + "|" + (int)Math.Round(pbase * 4f) + "|" + (int)rowW;
+            if (pck != prevRowKey)
+            {
+                // 取「和本句同一套折行规则」算出来的第一行，而不是把整句连续排一遍再切：
+                // 后者会跨过原来的折行点，把第二行开头的字拉到上行结尾（看着像第二行被拽上来）。
+                var wl = Wrap(g, pfull, pbase, rowW, Style.MusicFixedBox ? 64 : MaxWrapLines);
+                prevRowKey = pck;
+                prevRowText = wl.Count > 0 ? wl[0] : pfull;
+            }
             float psz = animating ? size + (nbSize - size) * pAnim : nbSize;
-            string ptxt = OneLine(g, Show(prev), psz, rowW);
+            string ptxt = prevRowText;
             float stepUp = hZh + GapPx;
             float py = curTop - stepUp;
             if (animating && dphi > 0.01f)
@@ -8113,9 +8741,34 @@ class MusicHud : Form
             Color pc = animating ? Mix2(main, neighbor, pAnim) : neighbor;
             ArcRow(g, go, ptxt, psz, pc, py, hZh, rowW, right, rects, cols, Style.MusicArc, +1, ysPrev);
         }
+        // 滚动时最上面那句要跟着滑出去、同时淡掉：只画 prev 的话，屏幕上原本最上面那一行
+        // 会在动画第一帧凭空消失，然后 prev 才从本句位置升上来——中间断一拍，看着像“上句直接没了”。
+        if (softPass && animating && prev2 != null && dphi > 0.01f)
+        {
+            string p2full = Show(prev2);
+            float p2base = size;
+            string p2ck = p2full + "|" + (int)Math.Round(p2base * 4f) + "|" + (int)rowW;
+            if (p2ck != prev2RowKey)
+            {
+                var wl2 = Wrap(g, p2full, p2base, rowW, Style.MusicFixedBox ? 64 : MaxWrapLines);
+                prev2RowKey = p2ck;
+                prev2RowText = wl2.Count > 0 ? wl2[0] : p2full;
+            }
+            float phi2 = phiP - dphi;
+            float roll2 = Rup * ((float)Math.Sin(phi2) - (float)Math.Sin(-dphi));
+            float py2 = curTop - (hZh + GapPx) + roll2;
+            float ys2 = Math.Abs((float)Math.Cos(phi2));
+            int a2 = (int)(neighbor.A * (1f - pAnim));
+            if (a2 > 4)
+            {
+                Color pc2 = Color.FromArgb(Math.Min(255, a2), neighbor.R, neighbor.G, neighbor.B);
+                ArcRow(g, go, prev2RowText, nbSize, pc2, py2, hZh, rowW, right, rects, cols, Style.MusicArc, +1, ys2);
+            }
+        }
         if (curc != null && !softPass)
         {
-            Color curColor = animating ? Mix2(neighbor, main, pAnim) : main;   // 从下面转上来时由暗转亮
+            Color curColor = (!animating && curIsHeld) ? neighbor : (animating ? Mix2(neighbor, main, pAnim) : main);   // 从下面转上来时由暗转亮
+            if (curIsHeld) enC = neighbor;   // 间奏时英文和中文用同一个色（连 alpha 一起），不能只 Blend RGB，否则英文会显得更亮   // 间奏 hold 时英文也不上主色
             string zh = curc.Translation.Length > 0 ? curc.Translation : curc.Original;
             string en = Style.MusicEn && curc.Translation.Length > 0 ? curc.Original : "";
             int boxL = Math.Max(1, Math.Min(3, Style.MusicBoxLines));
@@ -8172,13 +8825,7 @@ class MusicHud : Form
         }
         else if (curc == null && softPass)
         {
-            if (held != null)
-                // 本句唱完、下一句还没开始的空档：hold 住刚唱完那句。
-                // 固定框里要和正常本句一样贴着框顶画（高度给 hZh），
-                // 之前按 3 行整格居中，这一瞬间整块会往下掉一行，等下一句到了才回位
-                RowR(g, go, Show(held), size, FontStyle.Regular, neighbor, y + rollMain,
-                    Style.MusicFixedBox ? hZh : curSlot, rowW, right, rects, cols);
-            else if (next != null)
+            if (next != null)
             {
                 // 还没到第一句（前奏）：把下一句直接摆在中间，不留空格
                 RowR(g, go, Show(next), size, FontStyle.Regular, neighbor, y + rollMain, curSlot, rowW, right, rects, cols);
@@ -8431,7 +9078,9 @@ class MusicHud : Form
             string key = text + "|" + ((int)sizePx) + "|" + ((int)(ring * 10));
             if (enBmp == null || enKey != key)
             {
-                if (enBmp != null) enBmp.Dispose();
+                // 不能 Dispose：同一帧里上/下句和本句会各调一次本函数，第二次换 key 时
+                // 第一张图可能已经进了 dtick 队列，Dispose 掉再访问 Width 就抛“参数无效”。
+                // 跑马灯位图一张几百 KB、每句最多换两次，交给 GC 回收即可。
                 var nb = new Bitmap(Math.Max(8, (int)Math.Ceiling(tw) + pad * 2), Math.Max(8, (int)Math.Ceiling(hh) + pad * 2), PixelFormat.Format32bppArgb);
                 using (var ng = Graphics.FromImage(nb))
                 {
@@ -8464,6 +9113,12 @@ class MusicHud : Form
         if (tw <= rowW)
         {
             float x0 = alignRight ? right - tw : alignLeft;
+            if (UseD2DLyric && !forceGdi)
+            {
+                dtick.Add(new DTick { Bmp = enBmp, X = x0 - pad, Y = by - pad, Off = 0f, Pad = pad, Clip = new RectangleF(x0, by, tw + 1, hh), C = c });
+                enTickering = false; enScrollKey = null;
+                return;
+            }
             g.DrawImage(enBmp, x0 - pad, by - pad);
             rects.Add(new RectangleF(x0, by, tw + 1, hh)); cols.Add(c);
             enTickering = false;
@@ -8480,6 +9135,12 @@ class MusicHud : Form
         if (off > span) off = span;
         float clipX = alignRight ? right - rowW : alignLeft;
         var clip = new RectangleF(clipX, by, rowW, hh + 2f);
+        if (UseD2DLyric && !forceGdi)
+        {
+            dtick.Add(new DTick { Bmp = enBmp, X = clipX - off - pad, Y = by - pad, Off = off, Pad = pad, Clip = clip, C = c });
+            enTickering = true;
+            return;
+        }
         var s1 = g.Save();
         g.SetClip(clip);
         g.DrawImage(enBmp, clipX - off - pad, by - pad);
@@ -8511,6 +9172,12 @@ class MusicHud : Form
             float tw = Math.Min(rowW, g.MeasureString(t, f).Width);
             float hh = f.GetHeight(g);
             float x = alignRight ? right - tw : alignLeft;
+            if (UseD2DLyric && !forceGdi)
+            {
+                float ringE = Style.EnRing(Style.EnOutMusic, Style.OutMusic);
+                dtxt.Add(new DTxt { T = t, X = x, Y = y + (rowH - hh) / 2, Sz = sizePx, Ring = ringE, H = hh, Argb = (uint)c.ToArgb(), Soft = inSoftPass, W = tw, Ys = 1f });
+                return;
+            }
             var r = new RectangleF(x, y + (rowH - hh) / 2, tw + 1, hh);
             Hud.DrawMasked(g, go, t, f, r, sf, b, Style.EnRing(Style.EnOutMusic, Style.OutMusic));
             rects.Add(r); cols.Add(c);
@@ -8619,6 +9286,8 @@ class MusicHud : Form
     // 行缓存：同一行文字（含描边）只画一次，之后整块贴图。
     // 之前每次 Render 都要对每行做 8 次 DrawString 描边，滚动/换句时每帧重来，4K 字号下每帧要十几毫秒
     static readonly Dictionary<string, Bitmap[]> rowCache = new Dictionary<string, Bitmap[]>();
+    // 行宽/行高：跟 rowCache 同寿命，省掉每帧重复的 MeasureString
+    static readonly Dictionary<string, float[]> rowMetrics = new Dictionary<string, float[]>();
 
     // 两个颜色按进度混，用来做「本句↔上下句」之间的连续过渡
     static Color Mix2(Color a, Color b, float t)
@@ -8639,10 +9308,32 @@ class MusicHud : Form
         float ring = Style.EnRing(Style.EnOutMusic, Style.OutMusic);
         int pad = (int)Math.Ceiling(Math.Max(0f, ring)) + 2;
         float hh, tw;
-            var f = GetFont(sz, st);
+        var f = GetFont(sz, st);
+        int mmq = (int)Math.Round(sz * 4f);
         {
-            hh = f.GetHeight(g);
-            tw = Math.Min(rowW, g.MeasureString(t, f).Width);
+            // 行宽/行高缓存：以前每帧每行都要 GetHeight + MeasureString 一次，
+            // 4K 字号下一行要 0.5~1.5ms，滚动时 8 行就是十几毫秒——这才是 draw 段的大头。
+            string mkey = t + "|" + mmq + "|" + (int)st + "|" + (int)(ring * 10) + "|" + (int)rowW;
+            float[] mm = null;
+            lock (rowMetrics) { rowMetrics.TryGetValue(mkey, out mm); }
+            if (mm != null) { tw = mm[0]; hh = mm[1]; }
+            else
+            {
+                hh = f.GetHeight(g);
+                tw = Math.Min(rowW, g.MeasureString(t, f).Width);
+                lock (rowMetrics)
+                {
+                    if (rowMetrics.Count > 768) rowMetrics.Clear();
+                    rowMetrics[mkey] = new float[] { tw, hh };
+                }
+            }
+            if (UseD2DLyric && !forceGdi)
+            {
+                float xD = alignRight ? right - tw : alignLeft;
+                float byD = y + (rowH - hh) / 2f;
+                dtxt.Add(new DTxt { T = t, X = xD, Y = byD, Sz = sz, Ring = ring, H = hh, Argb = (uint)c.ToArgb(), Soft = inSoftPass, W = tw, Ys = yScale });
+                return;
+            }
             string key = t + "|" + ((int)sz) + "|" + (int)st + "|" + ((int)(ring * 10));
             Bitmap[] pair = null;
             lock (rowCache) { rowCache.TryGetValue(key, out pair); }
@@ -8688,11 +9379,22 @@ class MusicHud : Form
             }
             float x = alignRight ? right - tw : alignLeft;
             float by = y + (rowH - hh) / 2f;
-            float dh = pair[0].Height * yScale;
-            float dby = by - pad + (pair[0].Height - dh) / 2f;
-            var dst = new RectangleF(x - pad, dby, pair[0].Width, dh);
-            g.DrawImage(pair[0], dst);
-            if (ring > 0f) go.DrawImage(pair[1], dst);
+            if (Math.Abs(yScale - 1f) < 0.002f)
+            {
+                // 不缩放时走整数 1:1 贴图：GDI+ 命中快速 blit，不做插值采样。
+                // 原来即使是静止行也传浮点 RectangleF，走的是插值路径，4K 下一行要 0.5ms 上下。
+                int ix = (int)Math.Round(x - pad), iy = (int)Math.Round(by - pad);
+                g.DrawImage(pair[0], ix, iy, pair[0].Width, pair[0].Height);
+                if (ring > 0f) go.DrawImage(pair[1], ix, iy, pair[1].Width, pair[1].Height);
+            }
+            else
+            {
+                float dh = pair[0].Height * yScale;
+                float dby = by - pad + (pair[0].Height - dh) / 2f;
+                var dst = new RectangleF(x - pad, dby, pair[0].Width, dh);
+                g.DrawImage(pair[0], dst);
+                if (ring > 0f) go.DrawImage(pair[1], dst);
+            }
             rects.Add(new RectangleF(x, by + hh * (1f - yScale) / 2f, tw + 1, hh * yScale));
             cols.Add(c);
         }
@@ -8773,7 +9475,9 @@ class MusicHud : Form
     {
         int baseW = bmp.Width, baseH = bmp.Height;
         bool owned;
+        long qb = Worker.NowUs();
         bmp = Hud.LayoutBitmap(bmp, LAYOUT_KEY, Hud.LayoutEdit, out owned);
+        long qbl = Worker.NowUs();
         int w = bmp.Width, h = bmp.Height;
 
         IntPtr screenDc = Win32.GetDC(IntPtr.Zero);
@@ -8806,8 +9510,9 @@ class MusicHud : Form
         }
         try
         {
-            var rc = new Rectangle(0, 0, w, h);
-            var data = bmp.LockBits(rc, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            var rect = new Rectangle(0, 0, w, h);
+            long q0 = Worker.NowUs();
+            var data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
             try
             {
                 if (data.Stride == w * 4)
@@ -8817,6 +9522,7 @@ class MusicHud : Form
                         Win32.CopyMemory(dibBits + y * w * 4, data.Scan0 + y * data.Stride, (IntPtr)(w * 4));
             }
             finally { bmp.UnlockBits(data); }
+            long q1 = Worker.NowUs();
 
             var size = new Win32.SIZE(w, h);
             var src = new Win32.POINT(0, 0);
@@ -8833,8 +9539,47 @@ class MusicHud : Form
             appliedLeft = pos.X; appliedTop = pos.Y; appliedW = w; appliedH = h;
 
             var dst = new Win32.POINT(pos.X + Style.OffXFor(LAYOUT_KEY), pos.Y + Style.OffYFor(LAYOUT_KEY));
-            var blend = new Win32.BLENDFUNCTION { BlendOp = 0, BlendFlags = 0, SourceConstantAlpha = (byte)(255 * Style.ClampAlpha(AlphaPct) / 100), AlphaFormat = 1 };
-            Win32.UpdateLayeredWindow(Handle, screenDc, ref dst, ref size, dibDc, ref src, 0, ref blend, 2);
+            if (UseDComp)
+            {
+                if (dcTried && (w > dcW || h > dcH))
+                {
+                    if (dcCtx != IntPtr.Zero) DCompShim.DC_Shutdown(dcCtx);
+                    dcCtx = IntPtr.Zero; dcTried = false;
+                }
+                if (!dcTried)
+                {
+                    dcTried = true;
+                    dcW = Math.Max(64, w); dcH = Math.Max(64, h);
+                    dcCtx = DCompShim.DC_Init(Handle, dcW, dcH);
+                    Hud.Log("[DComp] init " + (dcCtx != IntPtr.Zero ? "ok" : "failed") + " " + dcW + "x" + dcH);
+                }
+                if (dcCtx != IntPtr.Zero)
+                {
+                    int rcF = DCompShim.DC_Frame(dcCtx, dibBits, w * 4, w, h, dst.X, dst.Y, 100);
+                    if (rcF != 1)
+                    {
+                        Hud.Log("[DComp] frame rc=" + rcF + " w=" + w + " h=" + h + " bits=" + dibBits);
+                        DCompShim.DC_Shutdown(dcCtx);
+                        dcCtx = IntPtr.Zero;
+                    }
+                }
+            }
+            if (!UseDComp || dcCtx == IntPtr.Zero)
+            {
+                var blend = new Win32.BLENDFUNCTION { BlendOp = 0, BlendFlags = 0, SourceConstantAlpha = (byte)(255 * Style.ClampAlpha(AlphaPct) / 100), AlphaFormat = 1 };
+                Win32.UpdateLayeredWindow(Handle, screenDc, ref dst, ref size, dibDc, ref src, 0, ref blend, 2);
+            }
+            {
+                long q2 = Worker.NowUs();
+                dcMemUs += q1 - q0; dcSubUs += q2 - q1; dcBlUs += qbl - qb; dcStatN++;
+                if (dcStatN >= 60)
+                {
+                    Hud.Log(string.Format(CultureInfo.InvariantCulture, "[DComp] bl={0:F2}ms mem={1:F2}ms sub={2:F2}ms mode={3} {4}x{5}",
+                        dcBlUs / 1000.0 / dcStatN, dcMemUs / 1000.0 / dcStatN, dcSubUs / 1000.0 / dcStatN,
+                        UseDComp ? "dcomp" : "ulw", w, h));
+                    dcMemUs = dcSubUs = dcBlUs = 0; dcStatN = 0;
+                }
+            }
             {
                 int tk = Environment.TickCount;
             }
@@ -8864,6 +9609,7 @@ class SettingsForm : Form
     RadioButton npcGainA, npcGainB, npcGainC;   // 路人识别强度：宽松 / 标准 / 严格
     TextBox focusKeyBox;                         // 方位聚焦键（步行）
     TextBox focusCarBox;                         // 方位聚焦键（车上）
+    CheckBox focusOnCk;                          // 方位聚焦总开关（关掉就不监听任何输入）
 
     void SetFocusKeyVal(int idx, string val, TextBox box)
     {
@@ -9721,6 +10467,25 @@ class SettingsForm : Form
         };
         bindFocusBox(focusKeyBox, 0);
         bindFocusBox(focusCarBox, 1);
+        // 总开关：关掉后连轮询线程都不起，输入链路上什么都不挂
+        focusOnCk = new CheckBox
+        {
+            Text = "启用方位聚焦", Left = 404, Top = 176, Width = 150, Height = 24,
+            Checked = Style.FocusOn
+        };
+        gb.Controls.Add(focusOnCk);
+        tipBr.SetToolTip(focusOnCk,
+            "关掉后程序完全不监听鼠标和键盘：不起轮询线程，也不再有任何输入相关的代码在跑。\n"
+            + "不想要方位聚焦、或者怀疑它影响手感时，直接取消勾选。");
+        focusOnCk.CheckedChanged += (s2, e) =>
+        {
+            if (loading) return;
+            Style.FocusOn = focusOnCk.Checked;
+            focusKeyBox.Enabled = Style.FocusOn;
+            focusCarBox.Enabled = Style.FocusOn;
+            Hud.Log("focus enable -> " + Style.FocusOn);
+            try { if (Hud.ReloadNpcLockKey != null) Hud.ReloadNpcLockKey(); } catch { }
+        };
 
         // 多声道智能下混已固定开启（不再给开关）：杜比/空间音效设备离了它会压掉左右两侧的人声，
         // 而且方位（聚焦要用的左右/前后比）就是在这段里顺带算出来的，关掉等于把聚焦也关掉
@@ -10951,8 +11716,14 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
         Style.NpcGain = 0; if (npcGainA != null) npcGainA.Checked = true;                 // 宽松（本机固化值，engine.json 也是 -65）
         Style.MusicOwnOnly = false; if (musOwn != null) musOwn.Checked = false;           // 只显示自己放的 = 关
         Style.FocusKey = "RButton"; Style.FocusKeyCar = "";                               // 步行右键长按，车上同步行
+        Style.FocusOn = true;
         if (focusKeyBox != null) focusKeyBox.Text = Style.FocusKey;
         if (focusCarBox != null) focusCarBox.Text = "同步行";
+        if (focusOnCk != null)
+        {
+            focusOnCk.Checked = true;
+            focusKeyBox.Enabled = true; focusCarBox.Enabled = true;
+        }
         Style.OutRadio = 1f; Style.OutNpc = 1f; Style.OutPolice = 1f; Style.OutMusic = 1f;
         Style.OutPoliceCap = 1f; Style.PoliceCapScale = 100; Style.PoliceCapAlpha = 100;
         Style.PoliceCapShiftX = 0; Style.PoliceCapShiftY = 0;
@@ -11214,7 +11985,7 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
 
 static class Program
 {
-    public const string Ver = "1.6.0";   // 版本号：发出去之后更新只换 exe，这里能看出对方跑的是哪版
+    public const string Ver = "1.6.1";   // 版本号：发出去之后更新只换 exe，这里能看出对方跑的是哪版
     // 引擎 resources.json 的绝对路径：客户端要拿它旁边的 npc/speaker_keys.json
     public static string ResourcesFile = "";
 
@@ -11569,6 +12340,7 @@ static class Program
         ini["sub_color"] = Style.ToHex(Style.SubColor);
         ini["speaker_color"] = Style.ToHex(Style.SpeakerColor);
         ini["music"] = Style.MusicOn ? "on" : "off";
+        ini["d2d_sub"] = Style.D2DSub ? "on" : "off";
         ini["music_own"] = Style.MusicOwnOnly ? "on" : "off";
         ini["music_en"] = Style.MusicEn ? "on" : "off";
         ini["music_size"] = Style.MusicSize.ToString(CultureInfo.InvariantCulture);
@@ -11618,6 +12390,7 @@ static class Program
         ini["npc_lock_key"] = Style.NpcLockKey;
         ini["focus_key"] = Style.FocusKey;
         ini["focus_key_car"] = Style.FocusKeyCar;
+        ini["focus_on"] = Style.FocusOn ? "on" : "off";
         ini["out_radio"] = Style.OutRadio.ToString(CultureInfo.InvariantCulture);
         ini["out_npc"] = Style.OutNpc.ToString(CultureInfo.InvariantCulture);
         ini["out_police"] = Style.OutPolice.ToString(CultureInfo.InvariantCulture);
@@ -11721,6 +12494,12 @@ static class Program
     [STAThread]
     static int Main(string[] args)
     {
+        // UI 线程未处理异常：只记日志，不让 .NET 那个对话框打断游戏
+        Application.ThreadException += (s0, e0) =>
+        {
+            try { File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "crash.log"), DateTime.Now.ToString("HH:mm:ss.fff") + " UI " + e0.Exception + Environment.NewLine, Encoding.UTF8); } catch { }
+        };
+        try { Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException); } catch { }
         try { return Run(args); }
         catch (Exception ex)
         {
@@ -11866,6 +12645,7 @@ static class Program
         Style.EnLane = int.Parse(Get(ini, "en_lane_size", "0"), CultureInfo.InvariantCulture);
         Style.EnMusic = int.Parse(Get(ini, "en_music_size", "0"), CultureInfo.InvariantCulture);
         Style.MusicOn = Get(ini, "music", "on") != "off";
+        Style.D2DSub = Get(ini, "d2d_sub", "off") != "off";   // 默认关：GPU 满载时回读会把画面拖住
         Style.MusicOwnOnly = Get(ini, "music_own", "off") == "on";
         Style.MusicEn = Get(ini, "music_en", "on") != "off";
         Style.CaptionsOn = Get(ini, "subs", "on") != "off";
@@ -11918,6 +12698,7 @@ static class Program
         string focusCfg = Get(ini, "focus_key", "RButton");
         if (!string.IsNullOrEmpty(focusCfg)) Style.FocusKey = focusCfg;
         Style.FocusKeyCar = Get(ini, "focus_key_car", "");
+        Style.FocusOn = Get(ini, "focus_on", "on") != "off";
         if (Style.NpcGain < 0) Style.NpcGain = 0;
         if (Style.NpcGain > 2) Style.NpcGain = 2;
         // 描边粗细：没配过就是 1px（跟老版本观感一致）
@@ -13821,4 +14602,9 @@ static class Program
         catch { return ""; }
     }
 }
+
+
+
+
+
 
