@@ -4,9 +4,19 @@
 
 游戏音频引擎里那条收音机、车载电台、商店音乐、路人闲聊、警用频道的声轨，被 [Veyra 本地化引擎（GameSub）](https://github.com/liusihang/Veyra-LocalizationPlus) 识别后，GtaSub 把中文字幕按游戏 HUD 的样子画在屏幕上：按当前播放位置走行、双语上下排、卡拉 OK 式逐句高亮。
 
-当前版本 **v1.6.1**。
+当前版本 **v1.6.2**。
 
-### 最近更新（v1.5.9 → v1.6.1）
+### 最近更新（v1.6.1 → v1.6.2）
+
+完整日志见 [docs/release-notes-1.6.2.md](docs/release-notes-1.6.2.md)。这一版主要收卡顿，外加诊断开关和引擎侧的死亡清卡。
+
+- **卡顿三条**：找游戏进程挪到后台线程（原来每 2 秒在 UI 线程枚举一次进程，单次 25~33ms，老机器更久）；歌词面板空屏时停掉 120ms 重画定时器（每 5 秒上传次数 20~108 → 0）；顶层守护 900ms → 2000ms
+- **诊断模式开关**：设置 →「设置…」最下面，勾上后多记 `[环节]` / `[丢弃]` / `[警情] 快照` / `[环境]`，游戏退出自动弹「导出到桌面并打开」，反馈问题不用再教用户去哪找日志
+- **死亡 / 被捕后警情卡不再挂死**：引擎侧改动，用游戏自带的 `wasted` / `busted` 音效做触发（归一化互相关，命中分 0.65、连中两次确认）。`GtaSub_Engine_1.6.2.zip` 和全量包里已经包含；只换 exe、不换引擎的机器要单独覆盖 `GtaSub_Engine_patch_1.6.2.zip`
+- **中间三条警察字幕默认打开**：那三条只归 `police_extra` 一个开关；老 ini 里存了 `off` 的首次启动会迁移一次
+- **版本号对齐**：exe 内 `Ver` 与 `[环境]` 启动行都是 1.6.2；引擎包 `engine-build.txt` 标「1.6.2 build 6」
+
+### 上一版（v1.5.9 → v1.6.1）
 
 这一版主要动渲染和输入，界面、排版、识别都没改。**1.6.0 只是把版本号推进重发**：那个包和 1.5.9 的源码逐行比对只有版本号一行不同，没有任何功能改动，所以没有单独的 1.6.0 日志。
 
@@ -93,13 +103,14 @@ GtaSub 自己不携带引擎和字幕库，它们来自 Veyra 官方 Release。�
 > 现在 Release 里的包已经用标准 zip 重打，资源管理器可以直接打开。手上如果还是旧包，用 7-Zip 或 WinRAR 解压即可。
 | 包 | 内容 | 体积 | 必装 | 下载 |
 | --- | --- | --- | --- | --- |
-| `GtaSub_v1.5.9.zip` | 主程序 exe、ini、说明、源码、更新脚本 | ~370 KB | 是 | [Releases](https://github.com/k1447266100-alt/GtaSub/releases) |
-| `GtaSub_Engine_1.5.9.zip` | `GameSub\` 引擎本体（app / libs / runtime / ui） | 95.7 MB | 是 | [Releases](https://github.com/k1447266100-alt/GtaSub/releases) |
-| `GtaSub_Engine_patch_1.5.9.zip` | 已有旧引擎的人只覆盖这一包（17 个 py + npc 两份 json + 构建标识） | 0.38 MB | 升级用 | [Releases](https://github.com/k1447266100-alt/GtaSub/releases) |
-| `GameSub_Lib_radio.zip` | 电台、新闻、播客字幕库 | 34.5 MB | 推荐 | [Releases](https://github.com/k1447266100-alt/GtaSub/releases) |
-| `GameSub_Lib_music.zip` | 音乐歌词库 | 48.1 MB | 推荐 | [Releases](https://github.com/k1447266100-alt/GtaSub/releases) |
-| `GameSub_Lib_npc.zip` | 路人闲聊、电话通话库 | 78.1 MB | 可选 | [Releases](https://github.com/k1447266100-alt/GtaSub/releases) |
-| `GameSub_Lib_police.zip` | 警用频道库 | 3.12 GB | 可选 | [网盘](https://pan.baidu.com/s/1uiTvqkgPl-2NcUTy-6J3rA?pwd=9qgw) |
+| `GtaSub_v1.6.2.zip` | 主程序 exe、ini、说明、源码、更新脚本 | ~540 KB | 是 | [Releases](https://github.com/k1447266100-alt/GtaSub/releases) |
+| `GtaSub_Engine_1.6.2.zip` | `GameSub\` 引擎本体（app / libs / runtime / ui），已含死亡清卡 | 96.0 MB | 是 | [Releases](https://github.com/k1447266100-alt/GtaSub/releases) |
+| `GtaSub_Engine_patch_1.6.2.zip` | 只换 exe、引擎不换的人补这一包（5 个 py，含新增的 `police_reset_audio.py`） | 0.04 MB | 可选 | [Releases](https://github.com/k1447266100-alt/GtaSub/releases) |
+| `GtaSub_Engine_1.6.2_全量.zip` | 引擎全量（含 police 3.6 GB 数据），解压即用，不用再单独下库 | 3.38 GB | 可选 | [网盘](https://pan.baidu.com/s/1uiTvqkgPl-2NcUTy-6J3rA?pwd=9qgw) |
+| `GameSub_库_电台.zip` | 电台、新闻、播客字幕库 | 34.5 MB | 推荐 | [Releases](https://github.com/k1447266100-alt/GtaSub/releases) |
+| `GameSub_库_音乐歌词.zip` | 音乐歌词库 | 48.1 MB | 推荐 | [Releases](https://github.com/k1447266100-alt/GtaSub/releases) |
+| `GameSub_库_路人.zip` | 路人闲聊、电话通话库 | 78.1 MB | 可选 | [Releases](https://github.com/k1447266100-alt/GtaSub/releases) |
+| `GameSub_库_警察.zip` | 警用频道库 | 3.12 GB | 可选 | [网盘](https://pan.baidu.com/s/1uiTvqkgPl-2NcUTy-6J3rA?pwd=9qgw) |
 
 四个库可以只下其中几个：缺哪一路就少哪一路字幕，其余照常工作；启动时会提示缺哪几个文件。
 

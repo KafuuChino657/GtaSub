@@ -174,3 +174,25 @@ veyra_worker.py
 - 调试用 `--debug` 现在会把引擎原始事件同时写进 `hud-debug.log`，排查「有没有收到音频、有没有匹配上」不用再开控制台
 - 开发自测 `--thrtest`：推同一句 30 次，输出实际上传次数，用来验证重画节流有没有回退
 - 两个对比开关（ini）：`stereo_fold`（默认 `on`，2 声道折叠）、`voice_hp`（默认 `off`，60 Hz 高通）
+
+## 本版文件与校验
+
+| 文件 | 字节 | 内容 |
+| --- | --- | --- |
+| `GtaSub_v1.6.2.zip` | 554,447 | 主程序：exe、ini、说明、README、源码、更新脚本 |
+| `GtaSub_Engine_1.6.2.zip` | 100,698,404 | 引擎代码包（96 MB），含死亡清卡，`engine-build.txt` = 1.6.2 build 6 |
+| `GtaSub_Engine_patch_1.6.2.zip` | 39,300 | 只换 exe 的人补这 5 个 py |
+| `GtaSub_Engine_1.6.2_全量.zip` | 3,630,068,587 | 引擎全量，含 police 数据，超 GitHub 附件 2 GB 上限，走网盘 |
+
+四个库包（电台 / 音乐歌词 / 路人 / 警察）本版未改动。
+
+SHA-256：
+
+```
+13d5270f38639e2ba126233afaedacb4debc3c58b1b229ddb55a658e172ffc91  GtaSub_v1.6.2.zip
+76ccc877563d31500c8f8ecbb5b4afc1a8532796afbd77a2f8351ec8ba71e400  GtaSub_Engine_1.6.2.zip
+2aa425bc1fd7266b3a5387dc4f2a3b02f6ea0ef8cbfed44713637b6d3bdecc36  GtaSub_Engine_patch_1.6.2.zip
+d8aa3d9546b405e8bdc9771b65aeed2c97fc7c78cd5a461e8f76372b508f16e7  GtaSub_Engine_1.6.2_全量.zip
+```
+
+最新一份永远在 [`docs/SHA256SUMS.txt`](https://github.com/k1447266100-alt/GtaSub/blob/main/docs/SHA256SUMS.txt)。
