@@ -12867,7 +12867,7 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
 
 static class Program
 {
-    public const string Ver = "1.6.1";   // 版本号：发出去之后更新只换 exe，这里能看出对方跑的是哪版
+    public const string Ver = "1.6.2";   // 版本号：发出去之后更新只换 exe，这里能看出对方跑的是哪版
     // 引擎 resources.json 的绝对路径：客户端要拿它旁边的 npc/speaker_keys.json
     public static string ResourcesFile = "";
 
@@ -14304,8 +14304,8 @@ static class Program
                         scr2 = sb2.ToString();
                     }
                     catch { }
-                    Hud.Log(string.Format(CultureInfo.InvariantCulture,
-                        "[环境] 版本=1.6.1 系统={0} 64位={1} 核数={2} 屏={3} exe={4}",
+                    Hud.Log("[环境] 版本=" + Program.Ver + " " + string.Format(CultureInfo.InvariantCulture,
+                        "系统={0} 64位={1} 核数={2} 屏={3} exe={4}",
                         Environment.OSVersion.VersionString, Environment.Is64BitProcess ? 1 : 0,
                         Environment.ProcessorCount, scr2, Application.ExecutablePath));
                     Hud.Log("[环境] 跟随开关=" + (Style.AutoGame ? 1 : 0) + " 进程名单=" + gameProcs
