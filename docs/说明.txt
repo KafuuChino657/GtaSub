@@ -41,10 +41,11 @@ GtaSub v1.6.2 —— 给 PC 版 GTA VI（larp / CNF 私服）用的电台中文�
   缺个别库不影响其他库，点「确定」照常运行。
 
 【如果拿到的是「全量包」】
-  GtaSub_Engine_1.6.2_全量.zip 里是整套 GameSub（radio / music / npc / police 四套库都齐，
-  police 也已经还原好），但**不含 GtaSub.exe**，主程序要另外下 GtaSub_v1.6.2.zip：
-    · 解压后把 GameSub\ 放到 GtaSub.exe 旁边即可
-    · 不用另外装 Veyra，也不用再下官方 LocalizationPlus-Database-*.zip
+  GtaSub_1.6.2_全量.zip 里是整套东西：GtaSub.exe、GtaSub.ini、README、说明，
+  加整个 GameSub\（radio / music / npc / police 四套库都齐，police 也已还原好）。
+    · 解压出来就是 GtaSub\ 这一层，双击里面的 GtaSub.exe 就能用，不用再下别的包
+    · 注意别解成 GtaSub\GtaSub\（多套一层）
+    · 也不用另外装 Veyra，不用再下官方 LocalizationPlus-Database-*.zip
     · 解压需要约 8 GB 空闲（压缩包 3.4 GB + 解压后 7 GB）
     · 以后只更新程序的话，还是只覆盖新的 GtaSub.exe，GameSub 不用动
 【分开下载时，三个包怎么放】

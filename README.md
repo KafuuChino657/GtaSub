@@ -106,10 +106,10 @@ GtaSub 自己不携带引擎和字幕库，它们来自 Veyra 官方 Release。�
 | `GtaSub_v1.6.2.zip` | 主程序 exe、ini、说明、源码、更新脚本 | ~540 KB | 是 | [Releases](https://github.com/k1447266100-alt/GtaSub/releases) |
 | `GtaSub_Engine_1.6.2.zip` | `GameSub\` 引擎本体（app / libs / runtime / ui），已含死亡清卡 | 96.0 MB | 是 | [Releases](https://github.com/k1447266100-alt/GtaSub/releases) |
 | `GtaSub_Engine_patch_1.6.2.zip` | 只换 exe、引擎不换的人补这一包（5 个 py，含新增的 `police_reset_audio.py`） | 0.04 MB | 可选 | [Releases](https://github.com/k1447266100-alt/GtaSub/releases) |
-| `GtaSub_Engine_1.6.2_全量.zip` | 引擎全量（含 police 3.6 GB 数据），解压即用，不用再单独下库 | 3.38 GB | 可选 | [网盘](https://pan.baidu.com/s/1uiTvqkgPl-2NcUTy-6J3rA?pwd=9qgw) |
-| `GameSub_库_电台.zip` | 电台、新闻、播客字幕库 | 34.5 MB | 推荐 | [Releases](https://github.com/k1447266100-alt/GtaSub/releases) |
-| `GameSub_库_音乐歌词.zip` | 音乐歌词库 | 48.1 MB | 推荐 | [Releases](https://github.com/k1447266100-alt/GtaSub/releases) |
-| `GameSub_库_路人.zip` | 路人闲聊、电话通话库 | 78.1 MB | 可选 | [Releases](https://github.com/k1447266100-alt/GtaSub/releases) |
+| `GtaSub_1.6.2_全量.zip` | 全量包：exe、ini、文档 + 整个 `GameSub\`（含 police 3.6 GB 数据），解压即用，不用再单独下主程序和库 | 3.38 GB | 可选 | [网盘](https://pan.baidu.com/s/1uiTvqkgPl-2NcUTy-6J3rA?pwd=9qgw) |
+| `GameSub_库_电台.zip` | 电台、新闻、播客字幕库 | 34.5 MB | 推荐 | [网盘](https://pan.baidu.com/s/1uiTvqkgPl-2NcUTy-6J3rA?pwd=9qgw) |
+| `GameSub_库_音乐歌词.zip` | 音乐歌词库 | 48.1 MB | 推荐 | [网盘](https://pan.baidu.com/s/1uiTvqkgPl-2NcUTy-6J3rA?pwd=9qgw) |
+| `GameSub_库_路人.zip` | 路人闲聊、电话通话库 | 78.1 MB | 可选 | [网盘](https://pan.baidu.com/s/1uiTvqkgPl-2NcUTy-6J3rA?pwd=9qgw) |
 | `GameSub_库_警察.zip` | 警用频道库 | 3.12 GB | 可选 | [网盘](https://pan.baidu.com/s/1uiTvqkgPl-2NcUTy-6J3rA?pwd=9qgw) |
 
 四个库可以只下其中几个：缺哪一路就少哪一路字幕，其余照常工作；启动时会提示缺哪几个文件。

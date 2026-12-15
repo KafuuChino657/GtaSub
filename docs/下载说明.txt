@@ -1,19 +1,20 @@
 GtaSub 下载说明（2026-12-15 更新）
 ================================================================================
 
-这一版是 1.6.2 版插件 + 1.6.2 build 6 引擎。主程序 1 个、引擎 2 个（代码包 / 全量）、
-可选的引擎补丁 1 个、库包 4 个。
+这一版是 1.6.2 版插件 + 1.6.2 build 6 引擎。主程序 1 个、引擎代码包 1 个、
+可选的引擎补丁 1 个、库包 4 个，另有一个「exe + 引擎 + 四库」的全量包（网盘）。
 
   两个下载渠道：
 
   · GitHub Releases（快，不占网盘流量）：
     https://github.com/k1447266100-alt/GtaSub/releases/tag/v1.6.2
-    这里有：主程序、引擎代码包、引擎补丁、电台 / 路人 / 音乐 三个库
+    这里有：主程序、引擎代码包、引擎补丁
 
-  · 百度网盘（全套都在，含警察库和全量包）：
+  · 百度网盘（全套都在）：
     https://pan.baidu.com/s/1uiTvqkgPl-2NcUTy-6J3rA?pwd=9qgw    提取码：9qgw
 
-    警察库 3.12 GB、引擎全量 3.38 GB 超过 GitHub 附件 2 GB 上限，只能在网盘下。
+    四个库包和全量包都在网盘。警察库 3.12 GB、全量包 3.38 GB 超过 GitHub
+    附件 2 GB 上限，只能走网盘。
 
   ※ 新装：主程序 + 引擎代码包 + 自己用得到的库包，最少两个包。
   ※ 已经有引擎、只想升级：只下主程序包。想要死亡清卡那一条，再补引擎代码包或补丁。
@@ -25,8 +26,8 @@ GtaSub 下载说明（2026-12-15 更新）
 【必须先下的两个】
 
   1. GtaSub_v1.6.2.zip              0.55 MB   主程序（GtaSub.exe + GtaSub.ini + 说明 + 源码）
-                                               SHA256 5f4a50dac41c4090b3fb2549b7d11d92
-                                                      ede09f9a16771fc98e965b7f02b26d59
+                                               SHA256 bb0fc31981bc4618fad0b3fd9cdd3203
+                                                      afc8b705d12a66aecfbd1feb0af66074
   2. GtaSub_Engine_1.6.2.zip        96.0 MB   引擎（GameSub：runtime / app / libs / ui）
                                                内含死亡/被捕清卡（wasted/busted 音效触发）
                                                engine-build.txt = 「GtaSub 插件引擎 1.6.2 build 6」
@@ -61,18 +62,19 @@ GtaSub 下载说明（2026-12-15 更新）
   只装 电台 + 音乐 的话，引擎内存约 160 MB。
 
 
-【全量包（只有引擎，没有 exe）】
+【全量包（exe + 引擎 + 四库，一次到位）】
 
-  GtaSub_Engine_1.6.2_全量.zip   3.38 GB   引擎全量，含 police 3.6 GB 数据，
-                                           解压出来是一个 GameSub\ 文件夹。
+  GtaSub_1.6.2_全量.zip          3.38 GB   解压出来是一个 GtaSub\ 文件夹：
+                                           GtaSub.exe / GtaSub.ini / README / 说明 /
+                                           更新说明，加整个 GameSub\（含 police 3.6 GB）。
 
-  注意：这个包**不含 GtaSub.exe / GtaSub.ini**，主程序还是要下 GtaSub_v1.6.2.zip。
-  好处是不用再单独下四个库包，一次到位。
-  SHA256 d8aa3d9546b405e8bdc9771b65aeed2c
-         97fc7c78cd5a461e8f76372b508f16e7
+  不用再下主程序、引擎代码包和四个库包，解压即用。
+  装法见下面「装完的目录长相」，注意别解成 GtaSub\GtaSub\。
+  SHA256 1545953368031bfd9a3e9dfca96632c3
+         2cba9b502f1720408e47d1206349a167
 
-  以前的 GtaSub_1.6.0_全量.zip 是「exe + 引擎 + 四库」打包，1.6.2 没有这种包，
-  别拿 1.6.0 的全量包当 1.6.2 用。
+  早期那个 GtaSub_Engine_1.6.2_全量.zip 只有引擎、还漏了 police\unified.engine.json，
+  已作废，别再用。也别拿 GtaSub_1.6.0_全量.zip 当 1.6.2 用。
 
 
 【装完的目录长相】

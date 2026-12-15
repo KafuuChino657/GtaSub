@@ -92,7 +92,7 @@
 
 **这段逻辑在 `GameSub` 的 python 里，exe 改不了**。所以分两种走法：
 
-- 装 `GtaSub_Engine_1.6.2.zip`（代码包）或 `GtaSub_Engine_1.6.2_全量.zip`：里面已经包含，装完就有，不用再动手
+- 装 `GtaSub_Engine_1.6.2.zip`（代码包）或 `GtaSub_1.6.2_全量.zip`：里面已经包含，装完就有，不用再动手
 - 只换 exe、继续用旧引擎的机器：单独覆盖 `GtaSub_Engine_patch_1.6.2.zip`，解压后按同名覆盖 `GameSub\app\gamesub\` 下这 5 个文件：
 
 ```
@@ -182,17 +182,17 @@ veyra_worker.py
 | `GtaSub_v1.6.2.zip` | 554,447 | 主程序：exe、ini、说明、README、源码、更新脚本 |
 | `GtaSub_Engine_1.6.2.zip` | 100,698,404 | 引擎代码包（96 MB），含死亡清卡，`engine-build.txt` = 1.6.2 build 6 |
 | `GtaSub_Engine_patch_1.6.2.zip` | 39,300 | 只换 exe 的人补这 5 个 py |
-| `GtaSub_Engine_1.6.2_全量.zip` | 3,630,068,587 | 引擎全量，含 police 数据，超 GitHub 附件 2 GB 上限，走网盘 |
+| `GtaSub_1.6.2_全量.zip` | 3,630,402,130 | 全量包：exe + ini + 文档 + 整个 GameSub（含 police 3.6 GB），解压即用，超 GitHub 附件 2 GB 上限，走网盘 |
 
 四个库包（电台 / 音乐歌词 / 路人 / 警察）本版未改动。
 
 SHA-256：
 
 ```
-13d5270f38639e2ba126233afaedacb4debc3c58b1b229ddb55a658e172ffc91  GtaSub_v1.6.2.zip
+bb0fc31981bc4618fad0b3fd9cdd3203afc8b705d12a66aecfbd1feb0af66074  GtaSub_v1.6.2.zip
 76ccc877563d31500c8f8ecbb5b4afc1a8532796afbd77a2f8351ec8ba71e400  GtaSub_Engine_1.6.2.zip
 2aa425bc1fd7266b3a5387dc4f2a3b02f6ea0ef8cbfed44713637b6d3bdecc36  GtaSub_Engine_patch_1.6.2.zip
-d8aa3d9546b405e8bdc9771b65aeed2c97fc7c78cd5a461e8f76372b508f16e7  GtaSub_Engine_1.6.2_全量.zip
+1545953368031bfd9a3e9dfca96632c32cba9b502f1720408e47d1206349a167  GtaSub_1.6.2_全量.zip
 ```
 
 最新一份永远在 [`docs/SHA256SUMS.txt`](https://github.com/k1447266100-alt/GtaSub/blob/main/docs/SHA256SUMS.txt)。
