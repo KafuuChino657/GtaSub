@@ -1,4 +1,4 @@
-// GtaSub - 原生 PC 游戏字幕器（WASAPI 回环 -> GameSub 指纹引擎 -> 置顶 HUD）
+﻿// GtaSub - 原生 PC 游戏字幕器（WASAPI 回环 -> GameSub 指纹引擎 -> 置顶 HUD）
 
 using System;
 using System.Collections;
@@ -1442,8 +1442,11 @@ static class Style
     public static bool VoiceHp = false;
     public static bool AutoGame = true;       // 跟随游戏自动启停
     // 认哪些进程算「游戏在跑」：进程名（支持 * 通配）或窗口标题关键词，逗号分隔，设置里可以改
-    public static string GameProcess = "gta6,gtavi,gtav,larp,jaxe,cnf,foxhound,darner";
+    public static string GameProcess = "gta6,gtavi,gtav,larp,jaxe,cnf,foxhound,darner,vodka";
     public static string GameTitle = "Grand Theft Auto,Vice";
+    // 进程名里带这些词的一律不算游戏本体：启动器（伏特加 vodka-launcher、各类 updater）常驻不退出，
+    // 不排掉就会一直判定「游戏在跑」，字幕既不跟着出现也不跟着收起。名单里写 * 通配可强制认。
+    public static string GameSkip = "launcher,updater,patcher,installer";
     public static bool ExitWithGame = true;   // 游戏退出后连 GtaSub 一起退出
     public static int MusicSize = 37;
     public static string MusicSide = "right"; // right / center / left
@@ -1546,9 +1549,24 @@ static class Style
     public static bool PoliceCapSplit = false;
     public static string LauncherCmd = "";    // 启动器 cmd（随游戏一起打开时往里写一行）
     public static bool HookWanted = false;    // 用户勾过「随游戏一起打开」：启动器脚本被更新覆盖后自动补回
+    public static string LauncherExe = "";    // 启动器程序（.exe / .cmd / .bat / .ps1）：给「先开插件再开启动器」的桌面快捷方式用
+    public static string LauncherArgs = "";   // 启动器参数（可空）：命令行带参数开的场合原样带上
+
+    // 游戏内热键：字符串形式（"Shift+F7"），空 = 这个热键关掉不注册
+    public static string HotCaption = "Shift+F7";   // 字幕总开关
+    public static string HotSettings = "Shift+F8";  // 打开设置
+    public static string HotMusic = "Shift+F9";     // 歌词
+    public static string HotFollow = "Shift+F10";   // 跟随
+    public static string HotEnglish = "Shift+F11";  // 英文歌词
+    public static string HotDemo = "Shift+F6";      // 演示
+    public static string HotLayout = "Shift+F5";    // 布局模式
+
+    // 界面上提到热键的地方统一走这里：用户把键改掉或整个关掉，文案跟着变，不会写死 Shift+F5
+    public static string HotName(string hk, string dflt) { return string.IsNullOrEmpty(hk) ? dflt : hk; }
+    public static string MenuLabel(string name, string hk) { return string.IsNullOrEmpty(hk) ? name : name + "（" + hk + "）"; }
 
     // ---------------- 布局：每条车道自己的位置和缩放 ----------------
-    // 布局模式（Shift+F5）里用鼠标拖出来就记在这里，key 见 Style.LayoutKeys。
+    // 布局模式里用鼠标拖出来就记在这里，key 见 Style.LayoutKeys。
     // Free 存的是窗口中心点（屏幕像素），Zoom 是百分比（100 = 原样）。
     public static readonly string[] LayoutKeys = new string[] { "main", "npc", "police", "extra0", "extra1", "extra2", "lane_npc", "lane_npc2", "lane_cap", "music" };
     public static readonly Dictionary<string, Point> Free = new Dictionary<string, Point>();
@@ -1561,6 +1579,11 @@ static class Style
     }
     public static int ZoomOf(string k)
     {
+        // 路人第二条车道没被单独缩放过时，跟第一条走。
+        // 同一路字幕两条一大一小最容易被当成 bug（F6 演示里尤其明显：第三条复用最老的条，
+        // 一会儿在 105% 那条、一会儿在 100% 那条，看着像「替换位置的条框不对」）。
+        // 真想在自由布局里单独缩第二条，滚一下轮就会存下 zoom_lane_npc2，从此各走各的。
+        if (k == "lane_npc2" && !Zoom.ContainsKey("lane_npc2")) k = "lane_npc";
         int z;
         if (k != null && Zoom.TryGetValue(k, out z)) return Math.Max(50, Math.Min(250, z));
         return 100;
@@ -1598,6 +1621,46 @@ static class Style
     }
     // 只清位置、不动缩放：设置面板里点左/中/右、拖微调滑块时，把「拖出来的固定位置」让出来
     public static void ClearFree(string k) { if (k != null) { Free.Remove(k); Edge.Remove(k); } }
+
+    // ---- 上下依附：自由布局里把一条拖到另一条的正上/正下方松手，从此贴着那条走 ----
+    // 为什么要它：路人两条、警用副条三条过去各记各的死坐标，内容长短一变、某条显隐一变，
+    // 剩下几条就都留在旧位置，看着参差不齐。依附记的是「贴谁的边 + 哪一侧」，
+    // 每次排版现算：目标条挪了、变了高，它自己跟着走；横向仍按自己的左/中/右对齐。
+    public static readonly Dictionary<string, Rectangle> LastRect = new Dictionary<string, Rectangle>();
+    public static readonly Dictionary<string, string> Attach = new Dictionary<string, string>();
+    public static void SetRect(string k, Rectangle r)
+    {
+        if (k == null) return;
+        if (r.Width < 60 || r.Height < 8) { LastRect.Remove(k); return; }   // 隐藏时的 1x1 占位帧不算
+        LastRect[k] = r;
+    }
+    public static Rectangle RectOf(string k)
+    {
+        Rectangle r;
+        if (k != null && LastRect.TryGetValue(k, out r)) return r;
+        return Rectangle.Empty;
+    }
+    public static void SetAttach(string k, string target, string dir)
+    {
+        if (k == null) return;
+        if (string.IsNullOrEmpty(target) || target == k) { Attach.Remove(k); return; }
+        string rv;
+        if (Attach.TryGetValue(target, out rv) && rv.StartsWith(k + "|", StringComparison.Ordinal)) Attach.Remove(target);
+        Attach[k] = target + "|" + (dir == "up" ? "up" : "down");
+    }
+    public static void ClearAttach(string k) { if (k != null) Attach.Remove(k); }
+    public static string AttachOf(string k, out string dir)
+    {
+        dir = "down";
+        string v;
+        if (k == null || !Attach.TryGetValue(k, out v) || string.IsNullOrEmpty(v)) return null;
+        int i = v.IndexOf('|');
+        if (i <= 0) return null;
+        dir = v.Substring(i + 1);
+        return v.Substring(0, i);
+    }
+    // 只清位置锚点，缩放留着（依附时用：贴到邻居边上，但不该把用户调过的字号一起抹掉）
+    public static void ClearPos(string k) { if (k != null) { Free.Remove(k); Edge.Remove(k); } }
     public static void ClearLayout(string k)
     {
         if (k == null) return;
@@ -2411,16 +2474,56 @@ class Hud : Form
                 var pos = LayoutDestFor(LaneKey, fw, fh, zw, zh, l, t,
                     (int)Math.Round(destPadL * z / 100.0), (int)Math.Round(destPadT * z / 100.0),
                     (int)Math.Round(destPadR * z / 100.0), (int)Math.Round(destPadB * z / 100.0));
-                if (padExact) pos = new Point(padExactX, padExactY);
+                // 依附：X 照旧（自己的左/中/右），只把上下贴到目标条那条边上。
+                // 目标条的高度是随内容变的（路人一句长一句短），所以每帧现算，不能记死。
+                string gDir;
+                string gT = Style.AttachOf(LaneKey, out gDir);
+                // 依附优先于 padExact（那个是「卡下窄条」用的内部精确定位，普通条上不该压过用户拖出来的贴合）
+                if (gT != null)
+                {
+                    Rectangle rr = RectOfLaneLive(gT);     // 已经是「字」的范围
+                    if (!rr.IsEmpty && rr.Width > 60 && rr.Height > 8)
+                    {
+                        int gap = (int)Math.Round(3f * (scale > 0.1f ? scale : 1f));
+                        if (gap < 2) gap = 2;
+                        int myPt = (int)Math.Round(destPadT * z / 100.0), myPb = (int)Math.Round(destPadB * z / 100.0);
+                        pos = new Point(pos.X, gDir == "up" ? rr.Top - gap - (zh - myPb) : rr.Bottom + gap - myPt);
+                    }
+                }
+                Style.SetRect(LaneKey, new Rectangle(pos.X, pos.Y, zw, zh));
+                if (LaneLog && !string.IsNullOrEmpty(LaneKey))
+                    Log("[pos] " + LaneKey + " " + pos.X + "," + pos.Y + " " + zw + "x" + zh + " attach=" + (gT == null ? "-" : gT + "/" + gDir));
+                // 布局模式里手正按着这条：别去催贴在它身上那条，否则一拖两条一起走
+                if (!(LayoutEdit && (dragMove || dragSize))) NudgeAttach(LaneKey, 0);
                 // 内部一律按「本屏左上角 = 0,0」排，真正贴图时才加上这块屏在桌面里的偏移。
                 // 多屏时第二块屏的 X 是 3840 这种值，不加偏移窗口会整块跑回主屏。
                 int ax = pos.X + Style.OffXFor(LaneKey), ay = pos.Y + Style.OffYFor(LaneKey);
+                appliedLeft = pos.X; appliedTop = pos.Y; appliedW = zw; appliedH = zh;
                 if (Left != ax || Top != ay || Width != zw || Height != zh)
                     Win32.SetWindowPos(Handle, Win32.HWND_TOPMOST, ax, ay, zw, zh, Win32.SWP_NOACTIVATE);
             }
         }
         catch { }
     }
+    // 依附是「每帧现算」的，但被贴的那条先画出来、贴着的这条后画：目标一挪，
+    // 后面这条要是不重排就会停在旧位置等下一句字幕。这里在目标排完版后催它一次，
+    // 深度限 3 层（A贴B、B贴C 够用），互相贴的死循环也靠这个上限兜住。
+    static void NudgeAttach(string key, int depth)
+    {
+        if (depth > 3 || key == null) return;
+        foreach (var kv in Style.Attach)
+        {
+            if (!kv.Value.StartsWith(key + "|", StringComparison.Ordinal)) continue;
+            foreach (var x in AllHuds())
+            {
+                if (x == null || x.LaneKey != kv.Key) continue;
+                try { x.ApplyStyle(); } catch { }
+                NudgeAttach(kv.Key, depth + 1);
+                break;
+            }
+        }
+    }
+
     // 画布四周的留白（卡下窄条往左/上挪出来的那一圈）：定位时要按内容算，别把留白算进贴边
     int destPadL, destPadT, destPadR, destPadB;
     // 有留白时窗口位置直接给定：先按「没有留白的内容」算一遍基准位置，再把留白从左上扣掉，
@@ -2440,6 +2543,7 @@ class Hud : Form
 
     // ---- 托盘图标：常驻程序得有个看得见、能点掉的入口 ----
     static NotifyIcon Tray;
+    static ToolStripMenuItem TrayUpdateItem;
     public static Action StopEngine;   // 由主循环注入：退出前先把 python 引擎停掉
 
     [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
@@ -2513,11 +2617,14 @@ class Hud : Form
             if (ic == null) { try { ic = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { } }
             if (ic == null) ic = SystemIcons.Application;
             var m = new ContextMenuStrip();
-            m.Items.Add("打开设置（Shift+F8）", null, (s2, e) => { var h = OpenSettings; if (h != null) h(); });
-            m.Items.Add("显示 / 隐藏字幕（Shift+F7）", null, (s2, e) => { var h = ToggleCaptions; if (h != null) h(); });
-            m.Items.Add("歌词开关（Shift+F9）", null, (s2, e) => { var h = ToggleMusic; if (h != null) h(); });
-            m.Items.Add("英文行开关（Shift+F11）", null, (s2, e) => { var h = ToggleMusicEn; if (h != null) h(); });
+            m.Items.Add(Style.MenuLabel("打开设置", Style.HotSettings), null, (s2, e) => { var h = OpenSettings; if (h != null) h(); });
+            m.Items.Add(Style.MenuLabel("显示 / 隐藏字幕", Style.HotCaption), null, (s2, e) => { var h = ToggleCaptions; if (h != null) h(); });
+            m.Items.Add(Style.MenuLabel("歌词开关", Style.HotMusic), null, (s2, e) => { var h = ToggleMusic; if (h != null) h(); });
+            m.Items.Add(Style.MenuLabel("英文行开关", Style.HotEnglish), null, (s2, e) => { var h = ToggleMusicEn; if (h != null) h(); });
             m.Items.Add(new ToolStripSeparator());
+            TrayUpdateItem = new ToolStripMenuItem("检查更新…");
+            TrayUpdateItem.Click += (s2, e) => { try { UpdUI.Show(null); } catch (Exception ex) { MessageBox.Show(ex.Message, "检查更新"); } };
+            m.Items.Add(TrayUpdateItem);
             m.Items.Add("退出 GtaSub", null, (s2, e) => QuitApp());
             Tray = new NotifyIcon();
             Tray.Icon = ic;
@@ -2525,9 +2632,34 @@ class Hud : Form
             Tray.ContextMenuStrip = m;
             Tray.Visible = true;
             Tray.DoubleClick += (s2, e) => { var h = OpenSettings; if (h != null) h(); };
+            // 点「发现新版本」气泡直接打开检查更新窗口（里面已有下载好的更新，点一下就能装）
+            Tray.BalloonTipClicked += (s2, e) => { try { UpdUI.Show(null); } catch { } };
             Log("托盘图标已就绪");
+            try { Upd.AutoCheckOnStartup(); } catch { }
         }
         catch (Exception ex) { Log("托盘图标创建失败: " + ex.Message); }
+    }
+
+    // 自动更新在后台线程里调：气泡和菜单文字都要回到 UI 线程再动
+    public static void TrayTip(string title, string text)
+    {
+        try
+        {
+            var cur = Current;
+            Action a = delegate { try { if (Tray != null) Tray.ShowBalloonTip(5000, title, text, ToolTipIcon.Info); } catch { } };
+            if (cur != null && cur.IsHandleCreated) cur.BeginInvoke(a); else a();
+        }
+        catch { }
+    }
+    public static void SetTrayUpdateLabel(string text)
+    {
+        try
+        {
+            var cur = Current;
+            Action a = delegate { try { if (TrayUpdateItem != null) TrayUpdateItem.Text = text; } catch { } };
+            if (cur != null && cur.IsHandleCreated) cur.BeginInvoke(a); else a();
+        }
+        catch { }
     }
 
     // 统一的退出：停引擎 → 收托盘 → 关程序
@@ -2599,6 +2731,9 @@ class Hud : Form
     int dragWinLeft, dragWinTop;   // 拖动开始时的窗口左上角（拖动中只挪窗口，不重画）
     // 参考线状态：靠近阈值后开始计时，停满 1 秒才吸附
     bool guideNearV, guideNearH, guideSnapV, guideSnapH;
+    string dragAttachTarget, dragAttachDir;   // 拖动中贴住了谁（松手才真的记成依附）
+    bool dragDetached;                        // 这次拖动是否已经摘掉旧依附
+    string lastSnapLog = "";                  // 上一次的吸附结果（只在变化时打日志）
     long guideNearVFrom, guideNearHFrom;
     bool dragLoggedOnce;
     int dragZoom;
@@ -2606,6 +2741,17 @@ class Hud : Form
     long lastStuckLogUs;
     int appliedLeft, appliedTop, appliedW, appliedH;
     public string AppliedRect { get { return appliedLeft + "," + appliedTop + " " + appliedW + "x" + appliedH; } }
+    // 吸附自检用（--snaptest）：外部拿不到这几个私有值，开几个只读口子
+    public int AppliedLeft { get { return appliedLeft; } }
+    public int AppliedTop { get { return appliedTop; } }
+    public int AppliedW { get { return appliedW; } }
+    public int AppliedH { get { return appliedH; } }
+    public string SnapTarget { get { return dragAttachTarget; } }
+    public int SnapGotY { get { return lastSnapNy; } }
+    int lastSnapNy;
+    int lastSnapNx;
+    public int SnapGotX { get { return lastSnapNx; } }
+    public int SnapTest(int nx, int ny) { int sx; lastSnapNy = SnapToNeighbour(nx, ny, out sx); lastSnapNx = sx; return lastSnapNy; }
 
     // 这条 Hud 在布局里的名字（ini 里的键后缀）
     public string LaneKey
@@ -2852,7 +2998,7 @@ class Hud : Form
         }
         if (!LayoutEdit) ReassertTop(true);
         try { MusicHud.SetLayoutClickThrough(!LayoutEdit); if (MusicHud.Current != null) MusicHud.Current.Render(); } catch { }
-        Log("layout " + (LayoutEdit ? "on 左键拖动 / 右键上下缩放 / 滚轮缩放 / 双击复位" : "off"));
+        Log("layout " + (LayoutEdit ? "on 左键拖动 / 右键上下缩放 / 滚轮缩放 / 双击复位 / 拖到别的条上下松手即依附" : "off"));
         foreach (var x in AllHuds())
         {
             try
@@ -2972,6 +3118,95 @@ class Hud : Form
 
     // 拖动中的定位 + 参考线吸附。MouseMove 和静止计时器都走这里：
     // 鼠标停住不动就没有 MouseMove 事件，光靠事件永远等不到那 1 秒。
+    // 拖动中把本条吸到别的条正上/正下方：只认上下贴合（横向得有交集），阈值 15 逻辑像素。
+    // 即时吸附（不像屏幕中线要停满 1 秒才吸）：贴住相邻条是明确意图，不该跟"路过中线"一个待遇。
+    // 这里只改拖动时的窗口位置，真正记成依附在 MouseUp。
+    // 取另一条车道的「字」的范围：窗口矩形四周有留白（描边、行距、面板边），
+    // 用户看的是字，按窗口边算就会出现「明明贴上了却差几十像素，永远吸不住」。
+    Rectangle RectOfLaneLive(string lk)
+    {
+        if (string.IsNullOrEmpty(lk)) return Rectangle.Empty;
+        foreach (var h in AllHuds())
+        {
+            if (h == null || h.LaneKey != lk) continue;
+            if (!h.IsHandleCreated || !h.Visible) continue;
+            if (h.appliedW < 60 || h.appliedH < 8) continue;
+            int z = Style.ZoomOf(lk);
+            int pt = (int)Math.Round(h.destPadT * z / 100.0), pb = (int)Math.Round(h.destPadB * z / 100.0);
+            int pl = (int)Math.Round(h.destPadL * z / 100.0), pr = (int)Math.Round(h.destPadR * z / 100.0);
+            int w2 = Math.Max(1, h.appliedW - pl - pr), h2 = Math.Max(1, h.appliedH - pt - pb);
+            return new Rectangle(h.appliedLeft + pl, h.appliedTop + pt, w2, h2);
+        }
+        return Rectangle.Empty;
+    }
+
+    int SnapToNeighbour(int nx, int ny) { int dx0; return SnapToNeighbour(nx, ny, out dx0); }
+    int SnapToNeighbour(int nx, int ny, out int snapX)
+    {
+        dragAttachTarget = null; dragAttachDir = "";
+        snapX = nx;
+        int offX = Style.OffXFor(LaneKey), offY = Style.OffYFor(LaneKey);
+        // 自己的尺寸用窗口的实际尺寸：applied* 是「上一次排版」记的，拖动中不会更新，
+        // 拿它算「我多高」会让「贴上方」算成和我一样高，落下去就和目标重合了。
+        int bw = Math.Max(60, Width), bh = Math.Max(8, Height);
+        int l = nx + offX, t0 = ny + offY, r = l + bw, b0 = t0 + bh;
+        // 自己的字框：窗口里扣掉四周留白
+        int zMe = Style.ZoomOf(LaneKey);
+        int myPt = (int)Math.Round(destPadT * zMe / 100.0), myPb = (int)Math.Round(destPadB * zMe / 100.0);
+        int myPl = (int)Math.Round(destPadL * zMe / 100.0), myPr = (int)Math.Round(destPadR * zMe / 100.0);
+        int cL = l + myPl, cT = t0 + myPt, cR = r - myPr, cB = b0 - myPb;
+        int cy = cT + (cB - cT) / 2;
+                int snapGap = (int)Math.Round(3f * (scale > 0.1f ? scale : 1f)); if (snapGap < 2) snapGap = 2;
+        int snapLim = (int)Math.Round(12f * (scale > 0.1f ? scale : 1f)); if (snapLim < 8) snapLim = 8;
+        int snapOver = (int)Math.Round(6f * (scale > 0.1f ? scale : 1f));
+                int best = snapLim, bestNy = int.MinValue;
+        int bestX = snapLim, bestDx = int.MinValue; string bestXWho = "";
+        StringBuilder cand = new StringBuilder();
+        foreach (var h in AllHuds())
+        {
+            if (h == null || h == this) continue;
+            if (!h.IsHandleCreated || !h.Visible) continue;
+            if (h.appliedW < 60 || h.appliedH < 8) continue;
+            Rectangle rr = RectOfLaneLive(h.LaneKey);
+            if (rr.IsEmpty) continue;
+            if (!(cL < rr.Right && cR > rr.Left)) continue;      // 横向完全不搭，贴上下也没意义
+            // 中心已经进到它肚子里了：这不是「贴住」，是从它上面拖过去。
+            // 主字幕又宽又高，不挡这一下，拖到下面随便什么地方都会被它吸走。
+            if (cy > rr.Top && cy < rr.Bottom) { cand.Append(h.LaneKey + "=内 "); continue; }
+            int dDown = cT - rr.Bottom;         // 我的字顶离它字底多远
+            int dUp = rr.Top - cB;              // 它字顶离我字底多远
+            int sDown = (dDown >= -snapOver && dDown <= snapLim) ? Math.Abs(dDown) : 999;
+            int sUp = (dUp >= -snapOver && dUp <= snapLim) ? Math.Abs(dUp) : 999;
+            if (cand.Length < 200) cand.Append(h.LaneKey + "=" + Math.Min(sDown, sUp) + "/" + (sDown <= sUp ? "下" : "上") + " ");
+            if (sDown < sUp && sDown <= best)
+            {
+                best = sDown; bestNy = rr.Bottom + snapGap - myPt - offY;
+                dragAttachTarget = h.LaneKey; dragAttachDir = "down";
+            }
+            else if (sUp <= sDown && sUp <= best)
+            {
+                best = sUp; bestNy = rr.Top - snapGap - (bh - myPb) - offY;
+                dragAttachTarget = h.LaneKey; dragAttachDir = "up";
+            }
+            // 左右边沿对齐：字框左边对左边、右边对右边，谁近吸谁（和上下贴住可以同时发生）
+            int dxL = rr.Left - cL, dxR = rr.Right - cR;
+            int aL = Math.Abs(dxL), aR = Math.Abs(dxR);
+            if (aL <= snapLim && aL < bestX) { bestX = aL; bestDx = dxL; bestXWho = h.LaneKey + "/左"; }
+            if (aR <= snapLim && aR < bestX) { bestX = aR; bestDx = dxR; bestXWho = h.LaneKey + "/右"; }
+        }
+        if (bestDx != int.MinValue) snapX = nx + bestDx;
+        string snapNow = (dragAttachTarget == null ? "" : dragAttachTarget + "/" + dragAttachDir)
+            + (bestDx == int.MinValue ? "" : "|" + bestXWho);
+        if (snapNow != lastSnapLog)
+        {
+            lastSnapLog = snapNow;
+            Log("[snap] " + LaneKey + " " + (snapNow == "" ? "放开" : "-> " + snapNow + " gap=" + best)
+                + " dx=" + (bestDx == int.MinValue ? "-" : bestDx.ToString())
+                + " me=" + l + "," + t0 + " " + bw + "x" + bh + " | 候选 " + cand.ToString().Trim());
+        }
+        return bestNy == int.MinValue ? ny : bestNy;
+    }
+
     void DragApply()
     {
         if (!dragLoggedOnce)
@@ -2981,6 +3216,8 @@ class Hud : Form
         }
         Point cur = Cursor.Position;
         int dx = cur.X - dragFrom.X, dy = cur.Y - dragFrom.Y;
+        // 手真动了（超过 2px）才算「拖」：这时先摘掉自己的旧依附，否则每帧都被目标条拽回原位，根本拖不走。
+        if (dragMove && !dragDetached && (Math.Abs(dx) > 2 || Math.Abs(dy) > 2)) { dragDetached = true; Style.ClearAttach(LaneKey); }
         // 拖动只挪窗口，不重画：每动一下就重画会闪，而且很吃 CPU。
         // 内容（含虚线框）已经在位图里，跟着窗口一起走就行。
         // 多屏：边界按整个桌面算，可以拖到别的显示器上
@@ -3029,6 +3266,17 @@ class Hud : Form
         }
         catch { }
 
+        // 拖动中磁吸：靠近另一条的上下边就把它吸过去（看得见贴齐的那一下），松手才记成依附。
+        // 这是磁铁不是锁：继续拖离开阈值就自己松开，不会被目标条一路拽着走。
+        try
+        {
+            int sxs;
+            int sny = SnapToNeighbour(nx, ny, out sxs);
+            if (dragAttachTarget != null) ny = sny;
+            nx = sxs;
+        }
+        catch { }
+
         if (nx == appliedLeft && ny == appliedTop) return;
         appliedLeft = nx; appliedTop = ny;
         // 边拖边把锚点写成当前位置：警用副条每次重绘都按锚点定位，
@@ -3069,6 +3317,8 @@ class Hud : Form
             dragSize = e.Button == MouseButtons.Right;
             guideNearV = guideNearH = guideSnapV = guideSnapH = false;
             dragLoggedOnce = false;
+            dragDetached = false;
+            lastSnapLog = "";
             dragLastUs = 0;
             if (dragMove)
             {
@@ -3124,12 +3374,32 @@ class Hud : Form
             PushUndo(dragWinLeft, dragWinTop, appliedW);
             if (dragMove)
             {
+                // 松手补判一次「贴住谁」，并把位置落到吸住的点上（和拖动中的磁吸同一套算法）
+                try
+                {
+                    int snapXs;
+                    int snapY = SnapToNeighbour(appliedLeft, appliedTop, out snapXs);
+                    if (snapXs != appliedLeft) appliedLeft = snapXs;
+                    if (dragAttachTarget != null && snapY != int.MinValue) appliedTop = snapY;
+                }
+                catch { }
                 // 松手才记位置 + 重画一次（把虚线框画到最终位置，顺便校正尺寸）
                 int zz = Style.ZoomOf(LaneKey);
                 int pzL = (int)Math.Round(destPadL * zz / 100.0), pzR = (int)Math.Round(destPadR * zz / 100.0);
                 int pzT = (int)Math.Round(destPadT * zz / 100.0), pzB = (int)Math.Round(destPadB * zz / 100.0);
                 int czW = Math.Max(1, appliedW - pzL - pzR), czH = Math.Max(1, appliedH - pzT - pzB);
-                WritePos(appliedLeft, appliedTop, pzL, pzT, czW, czH);
+                if (!string.IsNullOrEmpty(dragAttachTarget))
+                {
+                    // 贴住了邻居：不记死坐标，改记「依附谁、哪一侧」，以后那条动它就跟着动
+                    // 不删 Free 锚：横向位置要保持用户拖到的位置，依附只接管上下（Apply 里只改 Y）
+                    Style.SetAttach(LaneKey, dragAttachTarget, dragAttachDir);
+                    Log("[依附] " + LaneKey + " -> " + dragAttachTarget + " " + dragAttachDir);
+                }
+                else
+                {
+                    Style.ClearAttach(LaneKey);
+                    WritePos(appliedLeft, appliedTop, pzL, pzT, czW, czH);
+                }
                 // 拖到别的显示器松手：把坐标换到那块屏的坐标系并钉住，不然窗口会画到桌面外
                 try { Style.RebaseLane(LaneKey, Screen.FromPoint(Cursor.Position)); } catch { }
                 // 拖到别的屏松手了：按那块屏的分辨率重算字号，再重绘一帧，
@@ -3137,6 +3407,8 @@ class Hud : Form
                 try { ApplyStyle(); } catch { }
                 dragMove = false;      // 先放开拖动锁，Render 才会按刚写下的锚点定位
                 try { Render(); } catch { }
+                // 松手把位置定下来之后，贴在它上/下面的条跟上（拖动过程中刻意没跟，免得两条一起动）
+                try { NudgeAttach(LaneKey, 0); } catch { }
             }
             dragMove = dragSize = false;
             guideNearV = guideNearH = guideSnapV = guideSnapH = false;
@@ -3166,7 +3438,7 @@ class Hud : Form
             string nv = (cur == "left") ? "right" : "left";
             if (npc) Style.NpcSide = nv; else Style.SubSide = nv;
             int keepTop = appliedTop;
-            Style.ClearLayout(LaneKey);
+            Style.ClearLayout(LaneKey); Style.ClearAttach(LaneKey);
             Log("layout " + LaneKey + " toggle side=" + nv + " keepTop=" + keepTop);
             try { ApplyStyle(); } catch { }          // 按新的一边重排（水平过去，垂直先回默认）
             try { WritePos(appliedLeft, keepTop, 0, 0, appliedW, appliedH); } catch { }   // 再把垂直拽回原处
@@ -3179,6 +3451,7 @@ class Hud : Form
     // 车道对应的识别分支（npc / radio / ...），只对 PoliceMode == 3 有意义
     public string LaneKind = "";
     public static bool DumpNextLane;
+    static readonly bool LaneLog = Environment.GetEnvironmentVariable("GTASUB_LANELOG") == "1";
     public static string DumpLaneName = "lane";
 
     // ---- 调整时的屏上预览：打开「位置微调」就在真位置画一句样例，关掉就收 ----
@@ -3431,15 +3704,10 @@ class Hud : Form
         Show();
         if (!police)
         {
-            Win32.RegisterHotKey(Handle, HOTKEY_ID, Win32.MOD_SHIFT | Win32.MOD_NOREPEAT, 0x76 /*F7*/);
-            bool r2 = Win32.RegisterHotKey(Handle, HOTKEY_ID + 1, Win32.MOD_SHIFT | Win32.MOD_NOREPEAT, 0x77 /*F8*/);
-            bool r3 = Win32.RegisterHotKey(Handle, HOTKEY_ID + 2, Win32.MOD_SHIFT | Win32.MOD_NOREPEAT, 0x78 /*F9*/);
-            bool r4 = Win32.RegisterHotKey(Handle, HOTKEY_ID + 3, Win32.MOD_SHIFT | Win32.MOD_NOREPEAT, 0x79 /*F10*/);
-            bool r5 = Win32.RegisterHotKey(Handle, HOTKEY_ID + 4, Win32.MOD_SHIFT | Win32.MOD_NOREPEAT, 0x7A /*F11 英文歌词*/);
-            bool r6 = Win32.RegisterHotKey(Handle, HOTKEY_ID + 5, Win32.MOD_SHIFT | Win32.MOD_NOREPEAT, 0x75 /*F6 全部字幕演示*/);
-            bool r7 = Win32.RegisterHotKey(Handle, HOTKEY_ID + 6, Win32.MOD_SHIFT | Win32.MOD_NOREPEAT, 0x74 /*F5 布局模式*/);
+            HotkeyHost = this;
+            ApplyHotkeys();
             bool r8 = RegisterNpcLock();
-            Log("hotkey reg F8=" + r2 + " F9=" + r3 + " F10=" + r4 + " F11=" + r5 + " F6=" + r6 + " F5=" + r7 + " 聚焦钩子=" + r8);
+            Log(" 聚焦钩子=" + r8);
             CreateTray();
         }
         AttachLayoutMouse();
@@ -3789,8 +4057,7 @@ class Hud : Form
     }
 
     // 把 "Shift+F12" 这类字符串拆成 RegisterHotKey 要的修饰键 + 虚拟键
-    static bool ParseHotkey(string s, out uint mods, out uint vk)
-    {
+    public static bool ParseHotkey(string s, out uint mods, out uint vk)    {
         mods = 0; vk = 0;
         if (string.IsNullOrEmpty(s)) return false;
         foreach (var rawPart in s.Split('+'))
@@ -3808,6 +4075,47 @@ class Hud : Form
             }
         }
         return vk != 0;
+    }
+
+    public static Hud HotkeyHost;   // 主 HUD（非警情）。热键挂在它的窗口句柄上
+
+    // 7 个热键按当前配置重新挂一遍：字符串空 = 这个键不要
+    static readonly string[] HotNames = new string[] { "字幕", "设置", "歌词", "跟随", "英文", "演示", "布局" };
+    public static string[] HotValues()
+    {
+        return new string[] { Style.HotCaption, Style.HotSettings, Style.HotMusic,
+            Style.HotFollow, Style.HotEnglish, Style.HotDemo, Style.HotLayout };
+    }
+    public static void SetHotValues(string[] v)
+    {
+        if (v == null || v.Length < 7) return;
+        Style.HotCaption = v[0] ?? "";
+        Style.HotSettings = v[1] ?? "";
+        Style.HotMusic = v[2] ?? "";
+        Style.HotFollow = v[3] ?? "";
+        Style.HotEnglish = v[4] ?? "";
+        Style.HotDemo = v[5] ?? "";
+        Style.HotLayout = v[6] ?? "";
+    }
+    public static void ReloadHotkeys()
+    {
+        Hud h = HotkeyHost;
+        if (h == null || h.IsDisposed) return;
+        try { if (!h.IsHandleCreated) return; h.ApplyHotkeys(); } catch { }
+    }
+    void ApplyHotkeys()
+    {
+        string[] vals = HotValues();
+        StringBuilder rep = new StringBuilder();
+        for (int i = 0; i < vals.Length; i++)
+        {
+            try { Win32.UnregisterHotKey(Handle, HOTKEY_ID + i); } catch { }
+            uint mods, vk;
+            if (!ParseHotkey(vals[i], out mods, out vk)) { rep.Append(HotNames[i] + "=关 "); continue; }
+            bool ok = Win32.RegisterHotKey(Handle, HOTKEY_ID + i, mods | Win32.MOD_NOREPEAT, vk);
+            rep.Append(HotNames[i] + "=" + vals[i] + (ok ? " " : "(被占用) "));
+        }
+        Log("hotkey " + rep);
     }
 
     static int lockMouseBtn = 0;      // 1 = Mouse4（XBUTTON1）, 2 = Mouse5（XBUTTON2）（保留字段，功能已废弃）
@@ -5819,6 +6127,10 @@ class Hud : Form
                 if (top > scr.Height - hi) top = Math.Max(0, scr.Height - hi);
                 // 只算逻辑坐标，别直接改窗口 Left/Top（那会先把窗口挪到未缩放的位置，再被拉回来＝闪）
                 SizeToApplied(wi, hi, wantL, top);
+                if (Environment.GetEnvironmentVariable("GTASUB_LANELOG") == "1")
+                    Log("[lane] " + LaneKey + " " + wi + "x" + hi + " px=" + px + " at=" + wantL + "," + top
+                        + " zoom=" + Style.ZoomOf(LaneKey) + "% sub=" + Style.SubSize
+                        + " txt=" + (primary.Length > 6 ? primary.Substring(0, 6) : primary));
                 if (DumpNextLane)
                 {
                     DumpNextLane = false;
@@ -7650,6 +7962,24 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
             Point pos = (LayoutEdit && dragMove)
                 ? new Point(appliedLeft, appliedTop)
                 : LayoutDest(lk, baseW, baseH, w, h);
+            // 依附在这里套：UpdateLayeredWindow 用的是这个 pos，SizeToApplied 算的那份随后会被这里覆盖，
+            // 所以「贴住谁」必须落在这一层才真的挪得动。横向照旧，只接管上下。
+            if (!(LayoutEdit && dragMove))
+            {
+                string gDir; string gT = Style.AttachOf(lk, out gDir);
+                if (gT != null)
+                {
+                    Rectangle rr = RectOfLaneLive(gT);    // 目标那条「字」的范围
+                    if (!rr.IsEmpty)
+                    {
+                        int z0 = Style.ZoomOf(lk);
+                        int pt0 = (int)Math.Round(destPadT * z0 / 100.0), pb0 = (int)Math.Round(destPadB * z0 / 100.0);
+                        int gap = (int)Math.Round(3f * (scale > 0.1f ? scale : 1f));
+                        if (gap < 2) gap = 2;
+                        pos = new Point(pos.X, gDir == "up" ? rr.Top - gap - (h - pb0) : rr.Bottom + gap - pt0);
+                    }
+                }
+            }
             appliedLeft = pos.X; appliedTop = pos.Y; appliedW = w; appliedH = h;
             // 老配置只有中心锚 free_police：第一次画出来时把当前左上角记成边锚，
             // 之后再遇到长通报变宽，就按这个边钉住，不用用户重新拖一遍
@@ -7722,7 +8052,7 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
         int dx, dy;
         int cw = Math.Max(1, w - padL - padR), ch = Math.Max(1, h - padT - padB);
         // 额外那条（extra0/1/2）：以前这里强行忽略锚点，防的是「点了贴左/居中/贴右被旧锚点盖掉」，
-        // 代价是布局模式（Shift+F5）里拖它根本记不住，一松手就弹回原位。
+        // 代价是布局模式里拖它根本记不住，一松手就弹回原位。
         // 现在改成锚点优先；三个位置选项一点下去就主动清锚点（OpenPoliceAdjust 里做），两边都不耽误。
         int[] eg = Style.EdgeOf(lkPos);
         Point? anc = Style.FreeOf(lkPos);
@@ -7928,8 +8258,8 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
             case "main": return "主字幕";
             case "npc": return "路人字幕";
             case "police": return "警情卡片";
-            case "lane_npc": return "路人车道";
-            case "lane_npc2": return "路人车道2";
+            case "lane_npc": return "路人字幕";
+            case "lane_npc2": return "路人字幕2";
             case "lane_cap": return "卡片下字幕";
             case "music": return "歌词面板";
         }
@@ -8255,7 +8585,7 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
     public int AlphaPct = 100;        // 歌词面板整体不透明度（%）
     public static bool SongActive;   // 正在放带歌词的歌
 
-    // ---- 布局模式（Shift+F5）：歌词面板也能单独拖 / 缩放 / 记住 ----
+    // ---- 布局模式：歌词面板也能单独拖 / 缩放 / 记住 ----
     const string LAYOUT_KEY = "music";
     int appliedLeft, appliedTop, appliedW, appliedH;
     public string AppliedRect { get { return appliedLeft + "," + appliedTop + " " + appliedW + "x" + appliedH; } }
@@ -10339,6 +10669,7 @@ class SettingsForm : Form
     ToolTip tipStartup;
     Button brApply;
     float uiScale = 1f;
+    public bool TabsLayout;      // 已重排成六页签：LayoutPanels 不再按老竖长条算尺寸
     bool subPosOpen, polPosOpen, musPosOpen;
     CheckBox preRadioCk, preNpcCk;   // 主条 / 路人各自的「显示前缀」
     CheckBox npcTagCk, npcTagLtr, npcTagNum;   // 路人编号：开关 + 字母/数字
@@ -10355,20 +10686,15 @@ class SettingsForm : Form
     {
         Text = "GtaSub 设置 · v" + Program.Ver;
         AutoScaleMode = AutoScaleMode.None;
-        float s;
-        using (var g0 = Graphics.FromHwnd(IntPtr.Zero)) s = g0.DpiX / 96f;
-        // 面板大小按分辨率算，不让人手动切档次：收起时约占工作区高 68%、宽 40%，但不低于系统 DPI 给的尺寸
-        float sDpi = s;
-        try
-        {
-            // 以鼠标所在那块屏为准。远程串流/虚拟显示器（如 2376x1080）抢占主屏时，
-            // 主屏口径会把面板算成一半大，人却在 4K 那块屏上看，于是“界面又变小了”。
-            var wa0 = Style.PickScreen().WorkingArea;
-            float kH = wa0.Height * 0.63f / 610f;    // 610 = 设计高度（收起状态）
-            float kW = wa0.Width * 0.34f / 600f;
-            s = Math.Max(sDpi, Math.Min(kH, kW));
-        }
-        catch { }
+        // 六页签版设计尺寸 520×424。缩放规则见 UiScale：
+        //   s = max(系统 DPI 比例, 占屏比例)，再用「屏幕放得下」压上限，夹在 0.85~2.20。
+        // 旧算法把 DPI 当地板（Math.Max），1366×768@150%、1920×1080@175% 会把面板顶出工作区，
+        // 底部按钮够不到；这里改成同一口径：DPI 只当"别比系统字小"的下限，上限永远由工作区说话。
+        float sDpi;
+        using (var g0 = Graphics.FromHwnd(IntPtr.Zero)) sDpi = g0.DpiX / 96f;
+        Rectangle wa0;
+        try { wa0 = Style.PickScreen().WorkingArea; } catch { wa0 = Screen.PrimaryScreen.WorkingArea; }
+        float s = UiScale.Compute(wa0, sDpi);
         float u = s / sDpi;   // 超出 DPI 的那部分由字号一起跟上，否则框大了字还是小的
         Font = new Font("Microsoft YaHei UI", 9f);
         FormBorderStyle = FormBorderStyle.FixedToolWindow;
@@ -10378,7 +10704,7 @@ class SettingsForm : Form
 
         var gs = new GroupBox { Text = "字幕", Left = 14, Top = 12, Width = 572, Height = 170 };
         gsBox = gs;
-        capOn = new CheckBox { Text = "显示字幕（Shift+F7 也可以切）", Left = 18, Top = 24, Width = 320, Height = 26, Checked = Style.CaptionsOn };
+        capOn = new CheckBox { Text = "显示字幕", Left = 18, Top = 24, Width = 320, Height = 26, Checked = Style.CaptionsOn };
         gs.Controls.Add(capOn);
         // 电台主条和路人车道不再共用一套「先选调谁、再拖滑块」的开关：
         // 位置、贴边、微调各自排一行，屏上在动哪一条一眼就能看出来
@@ -10408,7 +10734,7 @@ class SettingsForm : Form
         };
         outNpc.ValueChanged += (s2, e) => { if (!loading) Apply(); };
         gs.Controls.Add(outNpc);
-        // 左右对齐：电台一条、路人一条，各点各的。上下位置一律在布局模式（Shift+F5）里拖
+        // 左右对齐：电台一条、路人一条，各点各的。上下位置一律在布局模式里拖
         var tipSubSide = new ToolTip();
 
         gs.Controls.Add(Lbl("电台", 18, 96, 40));
@@ -10493,14 +10819,14 @@ class SettingsForm : Form
         gs.Controls.Add(npcAlphaVal2);
 
         // 双击复位会把字幕带回这里选的那一边，先讲清楚，免得以为程序乱跳
-        tipSubSide.SetToolTip(subSideL, "这两句都靠屏幕左边。\n布局模式（Shift+F5）里双击字幕条 = 切到另一边，高度保留不动。");
+        tipSubSide.SetToolTip(subSideL, "这两句都靠屏幕左边。\n布局模式里双击字幕条 = 切到另一边，高度保留不动。");
         tipSubSide.SetToolTip(subSideC, "这两句摆屏幕正中（默认）。");
         tipSubSide.SetToolTip(subSideR, "这两句都靠屏幕右边。");
-        tipSubSide.SetToolTip(npcSideL2, "路人车道靠屏幕左边，和电台那条互不影响。");
-        tipSubSide.SetToolTip(npcSideC2, "路人车道摆屏幕正中（默认）。");
-        tipSubSide.SetToolTip(npcSideR2, "路人车道靠屏幕右边，和电台那条互不影响。");
+        tipSubSide.SetToolTip(npcSideL2, "路人字幕靠屏幕左边，和电台那条互不影响。");
+        tipSubSide.SetToolTip(npcSideC2, "路人字幕摆屏幕正中（默认）。");
+        tipSubSide.SetToolTip(npcSideR2, "路人字幕靠屏幕右边，和电台那条互不影响。");
         tipSubSide.SetToolTip(subAlphaBar, "电台主条整体淡一点，0% = 完全看不见。只重画这一条，不卡。");
-        tipSubSide.SetToolTip(npcAlphaBar2, "路人车道整体淡一点，和电台那条各调各的。");
+        tipSubSide.SetToolTip(npcAlphaBar2, "路人字幕整体淡一点，和电台那条各调各的。");
 
         // 位置完全交给布局模式：这里不再放「字幕微调」（左右/上下偏移），少一层折叠
 
@@ -10525,23 +10851,26 @@ class SettingsForm : Form
         };
 
         // 这个勾挂在下面「英文字幕」的展开面板里（enPanel），这里只统一文案，不重复 Add
-        hideEnCb.Text = "字幕和歌词都显示英文（Shift+F11）";
-        tipEn.SetToolTip(hideEnCb, "Shift+F11 也能切。勾掉就不画英文行；五种字幕的英文字号在下面各自调。");
+        hideEnCb.Text = "字幕和歌词都显示英文";
+        tipEn.SetToolTip(hideEnCb, "勾掉就不画英文行；五种字幕的英文字号在下面各自调。");
 
         // 一键演示：把所有字幕条同时放出来 8 秒，看彼此会不会压
-        var demoBtn = new Button { Text = "多路演示（F6）", Left = 18, Top = 182, Width = 120, Height = 26 };
+        var demoBtn = new Button { Text = "多路演示", Left = 18, Top = 182, Width = 120, Height = 26 };
         demoBtn.Click += (s2, e) => { try { Style.CaptionsOn = true; Style.Raise(); Hud.FirePreviewAll(); } catch { } };
         gs.Controls.Add(demoBtn);
 
         // 自由布局：每条字幕条单独拖位置 / 缩放，拖完自动记住（和 Shift+F5 等价）
-        var layoutBtn = new Button { Text = "自由布局（F5）", Left = 146, Top = 182, Width = 130, Height = 26 };
+        var layoutBtn = new Button { Text = "自由布局", Left = 146, Top = 182, Width = 130, Height = 26 };
         layoutBtn.Click += (s2, e) => { try { Hud.ToggleLayout(); } catch { } };
         gs.Controls.Add(layoutBtn);
         var tipLayout = new ToolTip();
         tipLayout.SetToolTip(layoutBtn,
             "打开后每条字幕条（主字幕 / 警情卡片 / 警用副条各条 / 路人 / 歌词）都会画上虚线框并显示名字：\n" +
             "左键拖动 = 挪位置，右键上下拖 = 缩放，滚轮 = 缩放，双击某条 = 复位它。\n" +
-            "松手就写进 ini，下次启动保持。再按一次 Shift+F5 退出。");
+            "拖到另一条的上边/下边会被吸住，松手就贴住它：以后那条挪了、变高了，这条自己跟着走；\n" +
+            "靠近另一条的左沿/右沿会被吸齐（左右边沿对齐）。\n" +
+            "想脱开就直接把它拖走，拖离那条自然松开。\n" +
+            "松手就写进 ini，下次启动保持。再按一次 " + Style.HotName(Style.HotLayout, "自由布局") + " 退出。");
 
 
         // 说话人前缀：主条（电台）和路人各一个开关，跟警用那条的开关互不影响
@@ -10558,7 +10887,7 @@ class SettingsForm : Form
         };
         var tipPre = new ToolTip();
         tipPre.SetToolTip(preRadioCk, "主条（电台）台词前面那截说话人名字（「电台：」）；勾掉只留台词");
-        tipPre.SetToolTip(preNpcCk, "路人车道的说话人名字（「路人：」「路人 A：」）；勾掉只留台词");
+        tipPre.SetToolTip(preNpcCk, "路人字幕的说话人名字（「路人：」「路人 A：」）；勾掉只留台词");
         preRadioCk.Click += (s2, e) => { if (!loading) Apply(); };
         preNpcCk.Click += (s2, e) => { if (!loading) Apply(); };
         gs.Controls.Add(preRadioCk);
@@ -10599,7 +10928,7 @@ class SettingsForm : Form
         {
             Left = 18, Top = 212, Width = 540, Height = 20, AutoSize = false,
             ForeColor = SystemColors.GrayText,
-            Text = "位置在 Shift+F5 里拖：左键挪、右键上下拖 / 滚轮缩放、双击复位，松手即存"
+            Text = "位置在「自由布局」里拖：左键挪、右键上下拖 / 滚轮缩放、双击复位；拖到别的条上下松手会贴住它"
         };
         gs.Controls.Add(gsHint);
 
@@ -10609,10 +10938,10 @@ class SettingsForm : Form
         gmBox = gm;
         var tipMus = new ToolTip { AutoPopDelay = 15000, InitialDelay = 250, ReshowDelay = 120 };
         musOn = new CheckBox { Text = "显示歌词", Left = 18, Top = 24, Width = 110, Height = 26, Checked = Style.MusicOn };
-        tipMus.SetToolTip(musOn, "关掉就不出歌词面板，引擎照样在认歌。热键 Shift+F9 也可以切。");
+        tipMus.SetToolTip(musOn, "关掉就不出歌词面板，引擎照样在认歌。");
         gm.Controls.Add(musOn);
         musEn = new CheckBox { Text = "带英文", Left = 136, Top = 24, Width = 96, Height = 26, Checked = Style.MusicEn };
-        tipMus.SetToolTip(musEn, "歌词里同时显示英文原句。热键 Shift+F11。");
+        tipMus.SetToolTip(musEn, "歌词里同时显示英文原句。");
         gm.Controls.Add(musEn);
         musOwn = new CheckBox { Text = "只显示自己放的", Left = 240, Top = 24, Width = 180, Height = 26, Checked = Style.MusicOwnOnly };
         tipMus.SetToolTip(musOwn, "只出玩家车里电台放的音乐。街上店铺、别人车里放的歌不出歌词。\r\n判据和上游 2.2.5.2 一样：左右声道电平差超过 8 dB 就当真不是自己放的（自己放的是平衡的立体声直通）。\r\n上车后要等一秒多才恢复，属正常。正常听歌有漏显示就关掉这个开关。");
@@ -10682,9 +11011,9 @@ class SettingsForm : Form
         musSideR.Click += (s2, e) => { musSideVal = "right"; musSideR.Checked = true; musSideL.Checked = false; musSideC.Checked = false; Style.ClearFree("music"); Apply(); };
         // 布局模式里双击歌词面板 = 清掉位置记忆、回默认贴边，用户容易被吓一跳，这里先讲清楚
         var tipMusSide = new ToolTip();
-        tipMusSide.SetToolTip(musSideL, "歌词贴屏幕左边。\n布局模式（Shift+F5）里双击歌词面板 = 切到另一边，高度保留不动。");
+        tipMusSide.SetToolTip(musSideL, "歌词贴屏幕左边。\n布局模式里双击歌词面板 = 切到另一边，高度保留不动。");
         tipMusSide.SetToolTip(musSideC, "歌词摆屏幕正中。");
-        tipMusSide.SetToolTip(musSideR, "歌词贴屏幕右边。\n布局模式（Shift+F5）里双击歌词面板 = 切到另一边，高度保留不动。");
+        tipMusSide.SetToolTip(musSideR, "歌词贴屏幕右边。\n布局模式里双击歌词面板 = 切到另一边，高度保留不动。");
         gm.Controls.Add(musSideL);
         gm.Controls.Add(musSideC);
         gm.Controls.Add(musSideR);
@@ -10945,7 +11274,7 @@ class SettingsForm : Form
         tipEnSide.SetToolTip(enSideR, "英文行一律贴右边。");
         var tipEn2 = new ToolTip();
         tipEn2.SetToolTip(enSize, "主字幕条（电台/警用牌匾那条）的英文行字号，逻辑像素；0 = 中文的 68%");
-        tipEn2.SetToolTip(enLane, "路人车道那行英文的字号；0 = 车道中文的 68%");
+        tipEn2.SetToolTip(enLane, "路人字幕那行英文的字号；0 = 中文字幕的 68%");
         tipEn2.SetToolTip(enMusic, "歌词面板里英文原句那一行；0 = 歌词中文的 65%");
         tipEn2.SetToolTip(enPlate, "警用牌匾下面那行英文；0 = 牌匾中文的 68%");
         tipEn2.SetToolTip(enExtra, "警用副条（普通字幕条）的英文行；0 = 它自己中文的 68%");
@@ -10966,7 +11295,7 @@ class SettingsForm : Form
         polCapSplitCk = new CheckBox { Text = "字幕与卡片分离（可单独拖）", Left = 280, Top = 130, Width = 284, Height = 26, Checked = Style.PoliceCapSplit };
         polCapSplitCk.Click += (s2, e) => { if (!loading) Apply(); };
         new ToolTip().SetToolTip(polCapSplitCk,
-            "勾上以后这条窄字幕不再画在卡片里，而是自己一条：\nShift+F5 可以单独拖动、右键上下拖缩放、双击复位。\n卡片的大小、对齐、位置再怎么变都不影响它；卡片没有数据时它照样显示。");
+            "勾上以后这条窄字幕不再画在卡片里，而是自己一条：\n「自由布局」里可以单独拖动、右键上下拖缩放、双击复位。\n卡片的大小、对齐、位置再怎么变都不影响它；卡片没有数据时它照样显示。");
         gp.Controls.Add(polCapSplitCk);
         policeCapBtn = new Button { Text = "调这条字幕…", Left = 396, Top = 76, Width = 118, Height = 26 };
         policeCapBtn.Click += (s2, e) => OpenPoliceCapAdjust();
@@ -11294,15 +11623,15 @@ class SettingsForm : Form
         tipBr.SetToolTip(stepR10, "每 2 秒算 2 次；电台也会一起变慢到 1.0 秒。\r\n实测占用并不比 0.5 秒档低多少，换来的是出字更慢，只在不想让引擎频繁算的时候用。");
         Controls.Add(gb);
 
-        autoGame = new CheckBox { Text = "跟随游戏显示字幕：检测到游戏才显示，退出后收起（识别一直在听）", Left = 18, Top = 652, Width = 560, Height = 26, Checked = Style.AutoGame };
+        autoGame = new CheckBox { Text = "仅游戏内显示（检测到游戏才显示字幕，关掉则常驻）", Left = 18, Top = 652, Width = 560, Height = 26, Checked = Style.AutoGame };
         Controls.Add(autoGame);
-        exitWithGame = new CheckBox { Text = "游戏退出后同时关闭 GtaSub（默认留在后台等下一次开游戏）", Left = 18, Top = 676, Width = 520, Height = 26, Checked = Style.ExitWithGame };
+        exitWithGame = new CheckBox { Text = "游戏退出后同时关闭 GtaSub", Left = 18, Top = 676, Width = 520, Height = 26, Checked = Style.ExitWithGame };
         Controls.Add(exitWithGame);
-        runStartup = new CheckBox { Text = "开机自动启动 GtaSub（登录后在后台待命；不勾＝开机需手动启动）", Left = 18, Top = 700, Width = 552, Height = 26, Checked = IsStartupEnabled() };
+        runStartup = new CheckBox { Text = "开机自动启动 GtaSub", Left = 18, Top = 700, Width = 552, Height = 26, Checked = IsStartupEnabled() };
         Controls.Add(runStartup);
         hookCmd = new CheckBox
         {
-            Text = "随游戏一起打开（往启动器的 cmd 里写一行，开游戏就自动拉起 GtaSub）",
+            Text = "随游戏一起打开（限脚本启动器）",
             Left = 18, Top = 724, Width = 552, Height = 26,
             Checked = HasHook(Style.LauncherCmd)
         };
@@ -11342,10 +11671,10 @@ class SettingsForm : Form
             UpdateHookHint();
             Apply();
         };
-        checkLibs = new CheckBox { Text = "启动时检查字幕库完整性（缺库会弹提示；关掉＝不再提醒）", Left = 18, Top = 748, Width = 552, Height = 26, Checked = Style.CheckLibs };
+        checkLibs = new CheckBox { Text = "启动时检查字幕库完整性", Left = 18, Top = 748, Width = 552, Height = 26, Checked = Style.CheckLibs };
         Controls.Add(checkLibs);
         // 诊断模式：开了以后明细事件全记，游戏退出后弹一键导出条
-        verboseLog = new CheckBox { Text = "诊断模式：记录详细日志（排查卡顿 / 漏字幕），游戏退出后可一键导出", Left = 18, Top = 774, Width = 552, Height = 26, Checked = Style.VerboseLog };
+        verboseLog = new CheckBox { Text = "诊断模式（详细日志，退出游戏后可一键导出）", Left = 18, Top = 774, Width = 552, Height = 26, Checked = Style.VerboseLog };
         verboseLog.CheckedChanged += (s2, e) => { if (!loading) Apply(); };
         Controls.Add(verboseLog);
         tipStartup = new ToolTip { AutoPopDelay = 12000, InitialDelay = 300, ReshowDelay = 100 };
@@ -11370,7 +11699,7 @@ class SettingsForm : Form
         Controls.Add(close);
         var tip = new Label
         {
-            Text = "Shift + F5 布局 · F6 演示 · F7 字幕 · F8 设置\nF9 歌词 · F10 跟随 · F11 英文",
+            Text = "Shift+F5 布局 · Shift+F6 演示 · Shift+F7 字幕\nShift+F8 设置 · Shift+F9 歌词 · Shift+F10 仅游戏内显示\nShift+F11 英文",
             Left = 148, Top = 768, Width = 312, Height = 46,
             AutoSize = false,
             Font = new Font("Microsoft YaHei UI", 8f),
@@ -11424,27 +11753,26 @@ class SettingsForm : Form
         };
         musTopBar.ValueChanged += (s2, e) =>
         {
-            musTopVal.Text = TopWord(musTopBar.Value);
+            musTopVal.Text = TopWord(musTopBar.Value); if (!loading) Style.ClearFree("music");
             ApplyScope("music");
         };
 
         // 手动按 DPI 放大布局（WinForms 自动缩放对无设计器窗体不可靠）
         resetBtn = reset; closeBtn = close; tipLbl = tip; uiScale = s;
-        AutoScroll = true;   // 面板放大后展开“位置微调”可能比屏幕还高，超出部分走滚动条
-        ScaleAll(this, s);
+        AutoScroll = false;
+        // 先在"未缩放"的原始坐标上重排成六页签（Build 内部按 s 落坐标），再统一缩字号。
+        // 顺序不能反：ScaleAll 会把 18,24 变成 18,24(截断)，按坐标找控件就全落空了。
+        try { UiTabs.Build(this, s); } catch (Exception ex) { Hud.Log("tabs build failed: " + ex.Message); }
         ScaleFonts(this, u);
-        LayoutPanels();
 
         // ---- 退出按钮：贴「关闭」左边放，必须在缩放之后定位，否则 ScaleAll 会再算一遍 ----
         quitBtn = new Button();
         quitBtn.Text = "退出 GtaSub";
         quitBtn.Font = close.Font;
-        quitBtn.Width = Math.Max(90, close.Width);
-        quitBtn.Height = close.Height;
-        quitBtn.Top = moreBtn.Top;
-        quitBtn.Height = moreBtn.Height;
-        quitBtn.Left = moreBtn.Right + 8;
-        quitBtn.Width = close.Right - quitBtn.Left;
+        quitBtn.Width = (int)(124 * s);
+        quitBtn.Height = (int)(30 * s);
+        quitBtn.Left = (int)((UiTabs.DW - 132) * s);
+        quitBtn.Top = (int)((UiTabs.DH - UiTabs.FooterH + 4) * s) + UiTabs.CapH;
         quitBtn.Click += (s2, e) =>
         {
             if (MessageBox.Show(this, "确定退出 GtaSub？采集和引擎会一起停掉。", "退出", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
@@ -11452,6 +11780,7 @@ class SettingsForm : Form
         };
         Controls.Add(quitBtn);
         quitBtn.BringToFront();
+        try { UiTabs.PlaceQuit(quitBtn, s); } catch { }
 
         var scr = Style.PickScreen().WorkingArea;
         Left = scr.Left + (scr.Width - Width) / 2;
@@ -11557,8 +11886,8 @@ class SettingsForm : Form
         {
             string line = raw.TrimEnd('\r');
             string t = line.Trim();
-            if (t == HookStart) { inside = true; continue; }
-            if (t == HookEnd) { inside = false; continue; }
+            if (t == HookStart || t == "# " + HookStart) { inside = true; continue; }
+            if (t == HookEnd || t == "# " + HookEnd) { inside = false; continue; }
             if (inside) continue;
             // 早前手工加的那一行（没有标记）也一并清掉，免得重复启动
             if (t.IndexOf("GtaSub.exe", StringComparison.OrdinalIgnoreCase) >= 0
@@ -11584,21 +11913,68 @@ class SettingsForm : Form
     {
         try
         {
+            // .ps1 启动脚本（伏特加 launch-vodka.ps1 这种）用 # 注释、插在 param() 之后；
+            // .cmd/.bat 用 rem 和 @echo off 那套老规则
+            bool isPs = cmdPath.EndsWith(".ps1", StringComparison.OrdinalIgnoreCase)
+                     || cmdPath.EndsWith(".psm1", StringComparison.OrdinalIgnoreCase);
             Encoding enc;
             string text = ReadTextKeepEncoding(cmdPath, out enc);
             text = StripHook(text);
-            string block = HookStart + "\n" + HookLine() + "\n" + HookEnd + "\n";
-            int nl = text.IndexOf('\n');
-            string head = nl >= 0 ? text.Substring(0, nl + 1) : text;
-            string rest = nl >= 0 ? text.Substring(nl + 1) : "";
-            if (head.Trim().Equals("@echo off", StringComparison.OrdinalIgnoreCase))
-                text = head + block + rest;
+            string block = (isPs ? "# " : "") + HookStart + "\n"
+                         + (isPs ? PsHookLine() : HookLine()) + "\n"
+                         + (isPs ? "# " : "") + HookEnd + "\n";
+            if (isPs)
+            {
+                int at = 0;
+                string low = text.ToLowerInvariant();
+                int pi = low.IndexOf("param");
+                if (pi >= 0 && OnlyCommentsBefore(text, pi))
+                {
+                    int depth = 0, i = pi + 5;
+                    while (i < text.Length && text[i] != '(') i++;
+                    for (; i < text.Length; i++)
+                    {
+                        if (text[i] == '(') depth++;
+                        else if (text[i] == ')') { depth--; if (depth == 0) { i++; break; } }
+                    }
+                    while (i < text.Length && (text[i] == '\r' || text[i] == '\n')) i++;
+                    at = i;
+                }
+                text = text.Substring(0, at) + block + text.Substring(at);
+            }
             else
-                text = block + text;
+            {
+                int nl = text.IndexOf('\n');
+                string head = nl >= 0 ? text.Substring(0, nl + 1) : text;
+                string rest = nl >= 0 ? text.Substring(nl + 1) : "";
+                if (head.Trim().Equals("@echo off", StringComparison.OrdinalIgnoreCase))
+                    text = head + block + rest;
+                else
+                    text = block + text;
+            }
             File.WriteAllText(cmdPath, text.Replace("\n", "\r\n"), enc);
             return null;
         }
         catch (Exception ex) { return ex.Message; }
+    }
+
+    // param 之前只允许有注释和空行，否则说明不是「脚本开头」，别往中间插
+    static bool OnlyCommentsBefore(string text, int pos)
+    {
+        foreach (var raw in text.Substring(0, pos).Replace("\r\n", "\n").Split('\n'))
+        {
+            string t = raw.Trim().TrimStart('\uFEFF');
+            if (t.Length == 0 || t.StartsWith("#")) continue;
+            return false;
+        }
+        return true;
+    }
+
+    static string PsHookLine()
+    {
+        string exe = Application.ExecutablePath;
+        string dir = Path.GetDirectoryName(exe);
+        return "if (-not (Get-Process GtaSub -ErrorAction SilentlyContinue)) { Start-Process '" + exe + "' -WorkingDirectory '" + dir + "' }";
     }
 
     /// <summary>把启动行删掉（勾选取消时）。返回 null 表示成功。</summary>
@@ -11621,8 +11997,8 @@ class SettingsForm : Form
     {
         using (var d = new OpenFileDialog())
         {
-            d.Title = "选启动器脚本（series-x.cmd 这一类）";
-            d.Filter = "启动脚本 (*.cmd;*.bat)|*.cmd;*.bat|所有文件 (*.*)|*.*";
+            d.Title = "选启动器脚本（series-x.cmd / launch-vodka.ps1 这一类）";
+            d.Filter = "启动脚本 (*.cmd;*.bat;*.ps1)|*.cmd;*.bat;*.ps1|cmd/bat (*.cmd;*.bat)|*.cmd;*.bat|PowerShell (*.ps1)|*.ps1|所有文件 (*.*)|*.*";
             string dir = "";
             try { if (!string.IsNullOrEmpty(Style.LauncherCmd)) dir = Path.GetDirectoryName(Style.LauncherCmd); } catch { }
             if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir)) d.InitialDirectory = dir;
@@ -11728,7 +12104,7 @@ class SettingsForm : Form
 
             f.Controls.Add(Lbl("位置", 18, 92, 52));
             // 这三个只管文字在固定框里靠哪边：整条的位置不受它们影响，
-            // 想挪位置进布局模式（Shift+F5）直接拖，记住的坐标写在 ini 的 free_extraN。
+            // 想挪位置进布局模式直接拖，记住的坐标写在 ini 的 free_extraN。
             var sideL2 = new CheckBox { Text = "左对齐", Left = 76, Top = 90, Width = 104, Height = 26, Appearance = Appearance.Button, TextAlign = ContentAlignment.MiddleCenter, Checked = sideVal == "left" };
             var sideC2 = new CheckBox { Text = "居中", Left = 188, Top = 90, Width = 104, Height = 26, Appearance = Appearance.Button, TextAlign = ContentAlignment.MiddleCenter, Checked = sideVal == "center" };
             var sideR2 = new CheckBox { Text = "右对齐", Left = 300, Top = 90, Width = 104, Height = 26, Appearance = Appearance.Button, TextAlign = ContentAlignment.MiddleCenter, Checked = sideVal == "right" };
@@ -12060,7 +12436,7 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
             };
 
             barW.ValueChanged += (a, b) => { valW.Text = barW.Value + "% 屏宽"; apply(); };
-            barT.ValueChanged += (a, b) => { valT.Text = TopWord(barT.Value); apply(); };
+            barT.ValueChanged += (a, b) => { valT.Text = TopWord(barT.Value); Style.ClearFree("music"); apply(); };
             barA.ValueChanged += (a, b) => { valA.Text = barA.Value + "%"; apply(); };
             barPA.ValueChanged += (a, b) => { valPA.Text = barPA.Value + "%"; apply(); };
             barTA.ValueChanged += (a, b) => { valTA.Text = barTA.Value + "%"; apply(); };
@@ -12072,6 +12448,7 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
             var resetBtn2 = new Button { Text = "恢复默认", Left = 18, Top = 300, Width = 120, Height = 30 };
             resetBtn2.Click += (a, b) =>
             {
+                Style.ClearFree("music");   // 恢复默认＝回到按百分比算，拖动记的位置一起清掉
                 barW.Value = 23; barT.Value = 48;
                 barA.Value = 100; barPA.Value = 45; barTA.Value = 55;
                 barG.Value = 0; barR.Value = 30;
@@ -12106,6 +12483,8 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
         float k = uiScale;
         // 卡片微调那块已经拆成面板上的常驻行，不再有展开/收起
         musPosBtn.Text = musPosOpen ? "歌词微调 ▴" : "歌词微调 ▾";
+        // 已经重排成六页签：老竖长条的坐标/尺寸全部作废，别再按它算一遍，也别改窗口大小
+        if (TabsLayout) return;
         // 「英文字幕」改成弹独立小窗，这张面板平时只当控件仓库藏着（控件对象不能删，
         // SyncFromStyle / Apply 都还在往里读写）
         if (enPanel != null) enPanel.Visible = false;
@@ -12236,33 +12615,22 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
             f.MinimizeBox = false; f.MaximizeBox = false; f.ShowInTaskbar = false; f.TopMost = true;
             f.Font = new Font("Microsoft YaHei UI", 9f);
 
-            var movers = new Control[] { autoGame, exitWithGame, runStartup, hookCmd, checkLibs, verboseLog, gbBox, gdBox };
-            var oldTop = new int[movers.Length];
-            for (int i = 0; i < movers.Length; i++) oldTop[i] = movers[i].Top;
-
-            int[,] pos = new int[,] {
-                {18,20,520,26}, {18,48,520,26}, {18,76,552,26},
-                {18,102,552,26}, {18,130,552,26},
-                {18,592,556,26},
-                {6,160,572,250}, {6,418,572,50} };
-            for (int i = 0; i < movers.Length; i++)
-            {
-                f.Controls.Add(movers[i]);
-                movers[i].Visible = true;
-                movers[i].Bounds = new Rectangle((int)(pos[i,0] * s), (int)(pos[i,1] * s),
-                                                 (int)(pos[i,2] * s), (int)(pos[i,3] * s));
-            }
-            var ok = new Button { Text = "关闭", Left = (int)(18 * s), Top = (int)(628 * s), Width = (int)(120 * s), Height = (int)(30 * s) };
+            // 这些开关（联动 / 启动 / 识别分支 / 显示模式）已经搬进设置面板的「识别」「系统」两页，
+            // 这里不再把控件借走——只留「游戏识别」这段独立小窗，避免开一次弹窗把页面上的控件抢走。
+            var ok = new Button { Text = "关闭", Left = (int)(18 * s), Top = (int)(132 * s), Width = (int)(120 * s), Height = (int)(30 * s) };
             ok.Click += (a, b) => f.DialogResult = DialogResult.OK;
             f.Controls.Add(ok);
             f.AcceptButton = ok; f.CancelButton = ok;
 
             // 游戏识别：认哪些进程算游戏在跑。第三方启动器（jaxe 及各站私有组）exe 名千奇百怪，
             // 让用户自己指定，或者按一次「取当前窗口」自动把前台进程名加进来
-            var gid = new GroupBox { Text = "游戏识别（跟随游戏启停靠这个名单）", Left = (int)(14 * s), Top = (int)(476 * s), Width = (int)(572 * s), Height = (int)(104 * s) };
+            var gid = new GroupBox { Text = "游戏识别（跟随游戏启停靠这个名单）", Left = (int)(14 * s), Top = (int)(14 * s), Width = (int)(572 * s), Height = (int)(104 * s) };
             var procLbl = new Label { Text = "进程名", Left = (int)(18 * s), Top = (int)(30 * s), Width = (int)(60 * s), Height = (int)(22 * s), AutoSize = false };
             var procBox = new TextBox { Left = (int)(82 * s), Top = (int)(26 * s), Width = (int)(302 * s), Text = Style.GameProcess ?? "" };
             var grabBtn = new Button { Text = "取当前窗口", Left = (int)(394 * s), Top = (int)(24 * s), Width = (int)(160 * s), Height = (int)(28 * s) };
+            var skipLbl = new Label { Text = "排除", Left = (int)(18 * s), Top = (int)(66 * s), Width = (int)(60 * s), Height = (int)(22 * s), AutoSize = false };
+            var skipBox = new TextBox { Left = (int)(82 * s), Top = (int)(62 * s), Width = (int)(472 * s), Text = Style.GameSkip ?? "" };
+            skipBox.TextChanged += (a, b) => { Style.GameSkip = skipBox.Text; };
             procBox.TextChanged += (a, b) => { Style.GameProcess = procBox.Text; };
             grabBtn.Click += (a, b) =>
             {
@@ -12278,6 +12646,7 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
                     procBox.Text = cur + (cur.Length > 0 ? "," : "") + pn;
             };
             gid.Controls.Add(procLbl); gid.Controls.Add(procBox); gid.Controls.Add(grabBtn);
+            gid.Controls.Add(skipLbl); gid.Controls.Add(skipBox);
             f.Controls.Add(gid);
 
             // 每个开关都挂一条白话说明，鼠标停上去能看到“它是干嘛的、和别的什么关系”
@@ -12285,28 +12654,18 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
             tips.SetToolTip(autoGame, "GtaSub 已经在跑之后的行为：检测到游戏启动就显示字幕并开始识别，游戏退出就隐藏并停止识别。\r\n不勾＝GtaSub 一启动就常驻显示、引擎一直在跑。");
             tips.SetToolTip(exitWithGame, "游戏退出后顺手把 GtaSub 也关掉，不留在后台。\r\n下次开游戏靠「开机自启」或「随游戏一起打开」之一把它拉起来。");
             tips.SetToolTip(runStartup, "写 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run 一个 GtaSub 项：登录 Windows 后在后台待命。\r\n和「随游戏一起打开」二选一即可；exe 换过目录要重新勾一次。");
-            tips.SetToolTip(hookCmd, "往当前启动器脚本（如 series-x.cmd）末尾写一行，开游戏时顺带拉起 GtaSub，平时不占后台。\r\n和「开机自启」二选一即可；启动器更新覆盖脚本后要重新勾。");
+            tips.SetToolTip(hookCmd, "往当前启动器脚本（如 series-x.cmd、launch-vodka.ps1）里写一段，开游戏时顺带拉起 GtaSub，平时不占后台。\r\n和「开机自启」二选一即可；启动器更新覆盖脚本后要重新勾。");
             tips.SetToolTip(checkLibs, "启动时核对 GameSub 下的字幕库，缺哪路提示哪路；关掉＝不再提醒。");
             tips.SetToolTip(verboseLog, "排查用：把显隐、置顶、推入字幕、额外条等明细事件全记进 hud-debug.log，日志会比平时大很多。\r\n勾上之后退出游戏会弹一个「导出到桌面并打开」的小条，方便直接打包发给我。正常使用时保持关闭。");
             tips.SetToolTip(procBox, "认哪些进程算游戏在跑：支持 * 通配，多个用逗号分隔。\r\n启动器名字对不上就切到游戏窗口点「取当前窗口」。");
+            tips.SetToolTip(skipBox, "进程名里带这些词的不算游戏本体（默认 launcher / updater / patcher / installer）。\r\n伏特加这类启动器会一直开着，不排除就会让字幕以为游戏一直在跑。\r\n个别游戏本体的 exe 真叫 xxxLauncher.exe，把 launcher 从这里删掉即可；\r\n或者在进程名单里用 * 通配强制认（如 vodka-lau*）。");
             tips.SetToolTip(grabBtn, "切到游戏窗口再点这里，自动把前台那个进程名加进名单。");
-            f.ClientSize = new Size((int)(600 * s), (int)(676 * s));
+            f.ClientSize = new Size((int)(600 * s), (int)(180 * s));
             // 弹出来就把焦点拿到本窗口、直接落在步长下拉上：
             // 窗口没激活时，第一次点击会被 Windows 吃掉只用来激活，看着就像“要点两下才展开”。
             f.Shown += (a, b) => { f.Activate(); };
 
-            f.FormClosing += (a, b) =>
-            {
-                for (int i = 0; i < movers.Length; i++)
-                {
-                    f.Controls.Remove(movers[i]);
-                    Controls.Add(movers[i]);
-                    movers[i].Visible = false;
-                    movers[i].Top = oldTop[i];
-                }
-                gbBox.Height = 0;
-                LayoutPanels();
-            };
+            f.FormClosing += (a, b) => { gbBox.Height = 0; };
             f.Shown += (s2, e2) => { Hud.SettingsOpen = true; Hud.SetCaptionsOnTop(false); };
             f.FormClosed += (s2, e2) => { Hud.SettingsOpen = Visible; Hud.SetCaptionsOnTop(true); };
             f.ShowDialog(this);
@@ -12423,7 +12782,7 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
             musWidthBar.Value = Math.Max(musWidthBar.Minimum, Math.Min(musWidthBar.Maximum, Style.MusicWidth));
             musWidthVal.Text = musWidthBar.Value + "% 屏宽";
             musTopBar.Value = Math.Max(musTopBar.Minimum, Math.Min(musTopBar.Maximum, Style.MusicTop));
-            musTopVal.Text = TopWord(musTopBar.Value);
+            musTopVal.Text = TopWord(musTopBar.Value); if (!loading) Style.ClearFree("music");
             if (musGapBar != null)
             {
                 musGapBar.Value = Math.Max(musGapBar.Minimum, Math.Min(musGapBar.Maximum, Style.MusicGap));
@@ -12455,8 +12814,7 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
         subCol = Style.SubColor;
         musCol = Style.MusicColor;
         subColor.Text = Style.ToHex(subCol);
-        subColor.BackColor = subCol;
-        subColor.ForeColor = (subCol.R + subCol.G + subCol.B > 380) ? Color.Black : Color.White;
+        Theme2.SetColorButton(subColor, subCol);   // 自绘小色块，不再整块染成选中色
         musCol = Style.MusicColor;
         musCol2 = Style.MusicPrevColor;
         musCol3 = Style.MusicTitleColor;
@@ -12496,8 +12854,7 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
         if (c.IsEmpty)
         {
             b.Text = "默认";
-            b.BackColor = Color.FromArgb(238, 238, 238);
-            b.ForeColor = Color.FromArgb(96, 96, 96);
+            Theme2.SetColorButton(b, Color.Empty);
             return;
         }
         SetSwatch(b, c);
@@ -12507,8 +12864,7 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
     {
         if (b == null) return;
         b.Text = Style.ToHex(c);
-        b.BackColor = c;
-        b.ForeColor = (c.R + c.G + c.B > 380) ? Color.Black : Color.White;
+        Theme2.SetColorButton(b, c);
     }
 
     void PickColor(int which)
@@ -12867,10 +13223,22 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
 
 static class Program
 {
-    public const string Ver = "1.6.2";   // 版本号：发出去之后更新只换 exe，这里能看出对方跑的是哪版
+    public const string Ver = "1.6.3";   // 版本号：发出去之后更新只换 exe，这里能看出对方跑的是哪版
     // 引擎 resources.json 的绝对路径：客户端要拿它旁边的 npc/speaker_keys.json
     public static string ResourcesFile = "";
 
+    // 热键的 ini 写法：留空必须写成 "off"。Get 把空串当"没配"→ 回落到默认键，
+    // 那样用户把框清空了、下次启动又变回 Shift+F9，等于关不掉。
+    static string HotWrite(string v) { return string.IsNullOrEmpty(v) ? "off" : v; }
+    static string HotRead(Dictionary<string, string> ini, string k, string dflt)
+    {
+        string v;
+        if (!ini.TryGetValue(k, out v)) return dflt;
+        v = (v ?? "").Trim();
+        if (v.Length == 0) return "";
+        if (v.Equals("off", StringComparison.OrdinalIgnoreCase) || v.Equals("none", StringComparison.OrdinalIgnoreCase)) return "";
+        return v;
+    }
     static string Get(Dictionary<string, string> ini, string k, string dflt)
     {
         string v;
@@ -12897,6 +13265,23 @@ static class Program
 
     static string LogPath;
     static Mutex SingleInstance;   // 单实例互斥体，进程存活期间一直挂着
+    // 启动时读进来的 ini（实时字典 + 路径）：自动更新的两个键从对话框改完要马上写回
+    public static Dictionary<string, string> IniLive;
+    public static string IniPathLive = "";
+
+    public static void SaveUpdatePrefsNow()
+    {
+        try
+        {
+            if (IniLive != null)
+            {
+                IniLive["update_url"] = (Upd.FeedUrl ?? "").Trim();
+                IniLive["auto_update"] = Upd.AutoCheck ? "on" : "off";
+            }
+            if (IniLive != null && !string.IsNullOrEmpty(IniPathLive)) SaveIni(IniPathLive, IniLive);
+        }
+        catch { }
+    }
 
     // 设置面板点「应用到引擎」时调：重写分支清单 + 重启 worker（引擎只在启动时读清单）
     public static Action ApplyBranches;
@@ -13137,16 +13522,121 @@ static class Program
                 if (keep) on++;
             }
             if (on < 1) { err = "引擎至少要有 1 路启用，不能全关"; return false; }
-            string p = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(src)), "resources.gtasub.json");
-            File.WriteAllText(p, ser.Serialize(doc), new UTF8Encoding(false));
+            // 每次写一个带时间戳的新清单：旧路径 resources.gtasub.json 可能被上一个实例或引擎
+            // 以自己的方式持着句柄，重试也抢不到，结果是分支开关失效、退回四路全开。
+            // 换新名字就不会抢锁，引擎按命令行给的新路径加载。
+            string dir = Path.GetDirectoryName(Path.GetFullPath(src));
+            string body = ser.Serialize(doc);
+            string p = Path.Combine(dir, "resources.gtasub." + DateTime.Now.ToString("HHmmss") + ".json");
+            File.WriteAllText(p, body, new UTF8Encoding(false));
+            CleanupBranchManifests(dir, p);
             outPath = p;
             return true;
         }
         catch (Exception ex) { err = ex.Message; return false; }
     }
 
+    // 清掉旧的分支清单，只留最近 3 个（含刚写的），避免目录里越积越多
+    static void CleanupBranchManifests(string dir, string keep)
+    {
+        try
+        {
+            var files = new List<string>(Directory.GetFiles(dir, "resources.gtasub*.json"));
+            files.RemoveAll(f => string.Equals(f, keep, StringComparison.OrdinalIgnoreCase));
+            files.Sort((a, b) =>
+            {
+                try { return File.GetLastWriteTime(b).CompareTo(File.GetLastWriteTime(a)); }
+                catch { return 0; }
+            });
+            for (int i = 0; i < files.Count; i++)
+            {
+                if (i >= 3) { try { File.Delete(files[i]); } catch { } }
+            }
+        }
+        catch { }
+    }
+
+    // 快捷方式模式：把启动器拉起来。delay<=0 立刻开，否则等插件站稳再开。
+    // 启动器本来就在跑就跳过，免得开出第二个。
+    static void KickLauncher(string exe, string exeArgs, int delay)
+    {
+        string lt = (exe ?? "").Trim().Trim('"');
+        if (lt.Length == 0) return;
+        string la = exeArgs ?? "";
+        if (delay > 0)
+        {
+            Thread th = new Thread(delegate()
+            {
+                try { Thread.Sleep(delay); } catch { }
+                RunLauncher(lt, la);
+            });
+            th.IsBackground = true;
+            th.Start();
+            return;
+        }
+        RunLauncher(lt, la);
+    }
+
+    // 目标可能不是 exe：命令行带参数的 exe、.cmd/.bat 脚本、.ps1 脚本都要能起。
+    // 不加这一层「通用」就是假的 —— 只认双击能开的 exe，命令行开游戏的用户根本用不了。
+    static void RunLauncher(string lt, string la)
+    {
+        try
+        {
+            if (!File.Exists(lt)) { try { Hud.Log("[启动] 快捷方式里的启动器不存在：" + lt); } catch { } return; }
+            string ext = "";
+            try { ext = Path.GetExtension(lt).ToLowerInvariant(); } catch { }
+            string wd = "";
+            try { wd = Path.GetDirectoryName(lt); } catch { }
+            string args = (la ?? "").Trim();
+            bool isScript = ext == ".cmd" || ext == ".bat" || ext == ".ps1";
+
+            // 「已经在跑就跳过」只对 exe 有意义；脚本拉起就退出，判名字会把下一次启动挡掉
+            if (!isScript)
+            {
+                string nm = "";
+                try { nm = Path.GetFileNameWithoutExtension(lt); } catch { }
+                if (nm.Length > 0 && Process.GetProcessesByName(nm).Length > 0)
+                {
+                    try { Hud.Log("[启动] 启动器已在运行，跳过拉起：" + nm); } catch { }
+                    return;
+                }
+            }
+
+            ProcessStartInfo psi;
+            if (ext == ".cmd" || ext == ".bat")
+            {
+                // cmd /c 的引号规则：整个命令再包一层引号，带空格的路径才不会断
+                string inner = "\"" + lt + "\"" + (args.Length > 0 ? " " + args : "");
+                psi = new ProcessStartInfo("cmd.exe", "/c \"" + inner + "\"");
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+            }
+            else if (ext == ".ps1")
+            {
+                psi = new ProcessStartInfo("powershell.exe",
+                    "-NoProfile -ExecutionPolicy Bypass -File \"" + lt + "\"" + (args.Length > 0 ? " " + args : ""));
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+            }
+            else
+            {
+                psi = new ProcessStartInfo(lt, args);
+                psi.UseShellExecute = true;
+            }
+            if (!string.IsNullOrEmpty(wd)) psi.WorkingDirectory = wd;
+            Process.Start(psi);
+            try
+            {
+                Hud.Log("[启动] 快捷方式模式：已拉起 " + lt + (args.Length > 0 ? "  参数：" + args : ""));
+            }
+            catch { }
+        }
+        catch (Exception ex) { try { Hud.Log("[启动] 拉起启动器失败：" + ex.Message); } catch { } }
+    }
+
     // 只改 ini 里的一行（key 不存在就补在末尾），不动别的设置
-    static void SetIniKey(string path, string key, string value)
+    public static void SetIniKey(string path, string key, string value)
     {
         try
         {
@@ -13193,6 +13683,8 @@ static class Program
 
     static void SaveIni(string path, Dictionary<string, string> ini)
     {
+        ini["update_url"] = (Upd.FeedUrl ?? "").Trim();
+        ini["auto_update"] = Upd.AutoCheck ? "on" : "off";
         ini["sub_size"] = Style.SubSize.ToString(CultureInfo.InvariantCulture);
         ini["en_size"] = Style.EnSize.ToString(CultureInfo.InvariantCulture);
         ini["en_police_plate_size"] = Style.EnPolicePlate.ToString(CultureInfo.InvariantCulture);
@@ -13242,8 +13734,18 @@ static class Program
         ini["auto_scale"] = Style.AutoScale ? "on" : "off";
         ini["check_libs"] = Style.CheckLibs ? "on" : "off";
         ini["launcher_cmd"] = Style.LauncherCmd ?? "";
+        ini["launcher_exe"] = Style.LauncherExe ?? "";
+        ini["launcher_args"] = Style.LauncherArgs ?? "";
+        ini["hot_caption"] = HotWrite(Style.HotCaption);
+        ini["hot_settings"] = HotWrite(Style.HotSettings);
+        ini["hot_music"] = HotWrite(Style.HotMusic);
+        ini["hot_follow"] = HotWrite(Style.HotFollow);
+        ini["hot_english"] = HotWrite(Style.HotEnglish);
+        ini["hot_demo"] = HotWrite(Style.HotDemo);
+        ini["hot_layout"] = HotWrite(Style.HotLayout);
         ini["game_process"] = Style.GameProcess ?? "";
         ini["game_title"] = Style.GameTitle ?? "";
+        ini["game_skip"] = Style.GameSkip ?? "";
         ini["screen"] = string.IsNullOrEmpty(Style.ScreenMode) ? "auto" : Style.ScreenMode;
         foreach (var lk in Style.LayoutKeys)
         {
@@ -13325,6 +13827,10 @@ static class Program
             int[] eg = Style.EdgeOf(lk);
             if (eg != null) ini["edge_" + lk] = eg[0] + "," + eg[1] + "," + eg[2] + (eg[3] > 0 ? "," + eg[3] : "");
             else ini.Remove("edge_" + lk);
+            string atDir;
+            string atT = Style.AttachOf(lk, out atDir);
+            if (atT != null) ini["attach_" + lk] = atT + "|" + atDir;
+            else ini.Remove("attach_" + lk);
             int zm = Style.ZoomOf(lk);
             if (zm != 100) ini["zoom_" + lk] = zm.ToString(CultureInfo.InvariantCulture);
             else ini.Remove("zoom_" + lk);
@@ -13332,7 +13838,36 @@ static class Program
         var sb = new StringBuilder();
         sb.AppendLine("# GtaSub 配置（改设置会自动写回）");
         foreach (var kv in ini) sb.AppendLine(kv.Key + "=" + kv.Value);
-        try { File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false)); } catch { }
+        string body = sb.ToString();
+        try
+        {
+            File.WriteAllText(path, body, new UTF8Encoding(false));
+            if (Style.VerboseLog) Hud.Log("[配置] 已保存 " + path + " " + body.Length + " 字节");
+        }
+        catch (Exception ex)
+        {
+            // 以前这里 catch 空的：exe 在 Program Files 或被杀软锁住时写不进去，
+            // 用户改完样式重开全没了还查不出原因。现在记日志 + 兜底写到用户目录。
+            try { Hud.Log("[配置] 保存失败：" + ex.Message + "（路径 " + path + "）"); } catch { }
+            string alt = AltIniPath();
+            try
+            {
+                string adir = Path.GetDirectoryName(alt);
+                if (!Directory.Exists(adir)) Directory.CreateDirectory(adir);
+                File.WriteAllText(alt, body, new UTF8Encoding(false));
+                try { Hud.Log("[配置] 已改写到 " + alt + "（下次启动会从这里读）"); } catch { }
+            }
+            catch (Exception ex2)
+            {
+                try { Hud.Log("[配置] 兜底写入也失败：" + ex2.Message); } catch { }
+            }
+        }
+    }
+
+    // 主 ini 写不进去时的备用位置：%LOCALAPPDATA%\GtaSub\GtaSub.ini
+    static string AltIniPath()
+    {
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GtaSub", "GtaSub.ini");
     }
 
     static void DumpMusicSoon(MusicHud mh)
@@ -13379,6 +13914,7 @@ static class Program
     [STAThread]
     static int Main(string[] args)
     {
+        try { Upd.StartupArgs = args ?? new string[0]; } catch { }
         // UI 线程未处理异常：只记日志，不让 .NET 那个对话框打断游戏
         Application.ThreadException += (s0, e0) =>
         {
@@ -13408,6 +13944,10 @@ static class Program
         }
         catch { try { Win32.SetProcessDPIAware(); } catch { } }
 
+        // 主题：Deep 深色/浅色两套皮肤 + 开窗防白闪（WM_SHOWWINDOW 之前把窗口压到 0 不透明，
+        // 画完第一帧再一步显形）。必须早于任何窗体创建，弹窗才套得上。
+        try { Theme2.Enable(); } catch { }
+
         // 默认就是 HUD 模式；要纯控制台日志加 --console
         bool hud = true;
         bool demo = false;
@@ -13424,6 +13964,7 @@ static class Program
         bool policeTest = false;
         bool laneTest = false;
         bool pallTest = false;
+        bool snapTest = false;
         bool laneShortTest = false;
         bool expireTest = false;
         bool previewTest = false;
@@ -13431,6 +13972,19 @@ static class Program
         bool layoutTest = false;
         bool layCycle = false;
         bool devTest = false;     // 逐个端点探测采集格式（杜比适配自查）
+        // 桌面快捷方式模式：GtaSub.exe --launch "C:\...\启动器.exe" [--launch-args "/x /y"]
+        // 有的启动器（伏特加 vodka-launcher）是 GUI 拉游戏、不读外部脚本，钩子挂不上去。
+        // 那就反过来：插件先起来，再把启动器拉起来。
+        // 带参数 / 是 .cmd .ps1 的场合也一样走这条：目标不一定是个能双击的 exe。
+        string launchTarget = null;
+        string launchArgs = null;
+        for (int ai = 0; ai < args.Length; ai++)
+        {
+            if (string.Equals(args[ai], "--launch", StringComparison.OrdinalIgnoreCase) && ai + 1 < args.Length) launchTarget = args[ai + 1];
+            else if (args[ai].StartsWith("--launch=", StringComparison.OrdinalIgnoreCase) && args[ai].Length > 9) launchTarget = args[ai].Substring(9);
+            else if (string.Equals(args[ai], "--launch-args", StringComparison.OrdinalIgnoreCase) && ai + 1 < args.Length) launchArgs = args[ai + 1];
+            else if (args[ai].StartsWith("--launch-args=", StringComparison.OrdinalIgnoreCase) && args[ai].Length > 14) launchArgs = args[ai].Substring(14);
+        }
         foreach (var a in args)
         {
             if (a == "--console") hud = false;
@@ -13476,6 +14030,7 @@ static class Program
             }
             else if (a == "--laycycle") { hud = true; layCycle = true; }   // 进布局再退出，验证样例条有没有残留
             else if (a == "--palltest") { hud = true; pallTest = true; }
+            else if (a == "--snaptest") { hud = true; snapTest = true; }
             else if (a == "--version")
             {
                 Console.WriteLine("GtaSub " + Ver);
@@ -13485,6 +14040,7 @@ static class Program
 
         string dir = AppDomain.CurrentDomain.BaseDirectory;
         string iniPath = Path.Combine(dir, "GtaSub.ini");
+
         // 同一份 GtaSub 只允许跑一个：两个实例会抢同一个回环设备，字幕会错乱
         if (hud && !demo && !musicTest && !policeTest && !laneTest && !previewTest && !devTest)
         {
@@ -13494,19 +14050,34 @@ static class Program
             Mutex m = new Mutex(true, "GtaSub_Single_" + tag, out created);
             if (!created)
             {
-                MessageBox.Show("GtaSub 已经在运行了。\n需要调整设置可以按 Shift+F8。",
+                // 快捷方式模式又点了一次：插件交给已经在跑的那个实例，这次只负责把启动器拉起来
+                if (!string.IsNullOrEmpty(launchTarget)) KickLauncher(launchTarget, launchArgs, 0);
+                else MessageBox.Show("GtaSub 已经在运行了。\n需要调整设置可以按 " + Style.HotName(Style.HotSettings, "系统页快捷键") + "。",
                     "GtaSub", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 try { m.Dispose(); } catch { }
                 return 0;
             }
             SingleInstance = m;   // 挂在静态字段上，别让 GC 顺手把互斥体回收掉
         }
+
+        // 上次已经下好并校验过的更新：先把文件换成新版，再用隐藏 cmd 拉起新 exe，本进程直接退出
+        try { if (Upd.ApplyPendingAtStartup(args)) return 0; } catch { }
+
+        // 快捷方式模式：插件自己先站稳（HUD / 采集 / 跟随都要一两秒），再把启动器拉起来
+        if (!string.IsNullOrEmpty(launchTarget)) KickLauncher(launchTarget, launchArgs, 2200);
         if (hud) LogPath = Path.Combine(dir, "gtasub.log");
         if (LogPath != null) { try { File.WriteAllText(LogPath, "=== GtaSub " + DateTime.Now + " ===" + Environment.NewLine, Encoding.UTF8); } catch { } }
         var ini = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        if (File.Exists(iniPath))
+        string iniSrc = iniPath;
+        if (!File.Exists(iniSrc))
         {
-            foreach (var raw in File.ReadAllLines(iniPath, Encoding.UTF8))
+            // exe 旁边没有就看兜底位置（上次主路径写失败时会写在用户目录）
+            string alt = AltIniPath();
+            if (File.Exists(alt)) { iniSrc = alt; try { Hud.Log("[配置] 主 ini 不在，改用 " + alt); } catch { } }
+        }
+        if (File.Exists(iniSrc))
+        {
+            foreach (var raw in File.ReadAllLines(iniSrc, Encoding.UTF8))
             {
                 var line = raw.Trim();
                 if (line.Length == 0 || line[0] == '#' || line[0] == ';' || line[0] == '[') continue;
@@ -13514,7 +14085,22 @@ static class Program
                 if (eq <= 0) continue;
                 ini[line.Substring(0, eq).Trim()] = line.Substring(eq + 1).Trim();
             }
+            // 文件有内容却一个键都没解析出来（编码坏了 / 被写成了乱码）：
+            // 以前会静默全用默认值，表现就是「设置全没记住」，这里留个证据
+            if (ini.Count == 0)
+            {
+                try
+                {
+                    string bad = iniSrc + ".bad-" + DateTime.Now.ToString("MMdd-HHmmss");
+                    File.Copy(iniSrc, bad, true);
+                    Hud.Log("[配置] ini 读不出任何键，已备份 " + bad + "，本次按默认值启动");
+                }
+                catch { }
+            }
         }
+
+        // 自动更新的两个键（update_url / auto_update），以及给对话框改完写回用的实时引用
+        try { Upd.LoadIni(ini); IniLive = ini; IniPathLive = iniPath; } catch { }
 
         // 默认就按「GameSub 文件夹放在 exe 旁边」找，发给别人的包解开即可用，不用改 ini
         string gsRoot = Path.Combine(dir, "GameSub");
@@ -13677,6 +14263,7 @@ static class Program
         Style.Free.Clear();
         Style.Edge.Clear();
         Style.Zoom.Clear();
+        Style.Attach.Clear();
         var known = new List<string>(Style.LayoutKeys);
         foreach (var kv in ini)
         {
@@ -13685,6 +14272,7 @@ static class Program
             if (ik.StartsWith("free_")) lk = ik.Substring(5);
             else if (ik.StartsWith("zoom_")) lk = ik.Substring(5);
             else if (ik.StartsWith("edge_")) lk = ik.Substring(5);
+            else if (ik.StartsWith("attach_")) lk = ik.Substring(7);
             else continue;
             if (!known.Contains(lk)) continue;
             if (ik.StartsWith("edge_"))
@@ -13699,6 +14287,11 @@ static class Program
                     if (ep.Length == 4) int.TryParse(ep[3].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out eh);
                     Style.SetEdge(lk, el, et, ew, eh);
                 }
+            }
+            else if (ik.StartsWith("attach_"))
+            {
+                var ap = kv.Value.Split('|');
+                if (ap.Length == 2 && ap[0].Trim().Length > 0) Style.SetAttach(lk, ap[0].Trim(), ap[1].Trim());
             }
             else if (ik.StartsWith("free_"))
             {
@@ -13782,6 +14375,15 @@ static class Program
         Style.ExitWithGame = Get(ini, "exit_with_game", "on") == "on";
         Style.AutoScale = true;                     // 固定打开：按屏幕分辨率自动缩放，不再做开关
         Style.LauncherCmd = Get(ini, "launcher_cmd", "");
+        Style.LauncherExe = Get(ini, "launcher_exe", "");
+        Style.LauncherArgs = Get(ini, "launcher_args", "");
+        Style.HotCaption = HotRead(ini, "hot_caption", "Shift+F7");
+        Style.HotSettings = HotRead(ini, "hot_settings", "Shift+F8");
+        Style.HotMusic = HotRead(ini, "hot_music", "Shift+F9");
+        Style.HotFollow = HotRead(ini, "hot_follow", "Shift+F10");
+        Style.HotEnglish = HotRead(ini, "hot_english", "Shift+F11");
+        Style.HotDemo = HotRead(ini, "hot_demo", "Shift+F6");
+        Style.HotLayout = HotRead(ini, "hot_layout", "Shift+F5");
         Style.HookWanted = Get(ini, "hook_on", "off") == "on";
         // 启动器更新（larp 换版本）会整个覆盖 series-x.cmd，把挂钩行冲掉：勾过就自动补回去
         if (Style.HookWanted && !string.IsNullOrEmpty(Style.LauncherCmd) && File.Exists(Style.LauncherCmd)
@@ -13790,7 +14392,7 @@ static class Program
             string herr = SettingsForm.WriteHook(Style.LauncherCmd);
             Hud.Log("hook: 启动器脚本被覆盖，已自动补回 " + Style.LauncherCmd + (herr == null ? "" : "（失败：" + herr + "）"));
         }
-        string gameProcs = Get(ini, "game_process", "gta6,gtavi,gtav,larp,jaxe,cnf,foxhound,darner");
+        string gameProcs = Get(ini, "game_process", "gta6,gtavi,gtav,larp,jaxe,cnf,foxhound,darner,vodka");
         string cleaned = Program.CleanProcList(gameProcs);
         if (cleaned != gameProcs)
         {
@@ -13800,6 +14402,7 @@ static class Program
         }
         Style.GameProcess = gameProcs;
         Style.GameTitle = Get(ini, "game_title", "Grand Theft Auto,Vice");
+        Style.GameSkip = Get(ini, "game_skip", "launcher,updater,patcher,installer");
         // 字幕贴哪块屏：auto 跟游戏主窗口走；fixed 记住位置（每条字幕钉在自己那块屏）
         Style.ScreenMode = Get(ini, "screen", "auto");
         {
@@ -13812,7 +14415,8 @@ static class Program
             }
         }
 
-        Console.OutputEncoding = new UTF8Encoding(false);
+        // 没有控制台句柄时（双击 exe 启动就是这样）设编码会抛 IOException「句柄无效」，直接崩在启动阶段
+        try { Console.OutputEncoding = new UTF8Encoding(false); } catch { }
         Say("GtaSub " + Ver + " 启动");
         Say("  引擎 : " + python);
         try
@@ -14309,6 +14913,7 @@ static class Program
                         Environment.OSVersion.VersionString, Environment.Is64BitProcess ? 1 : 0,
                         Environment.ProcessorCount, scr2, Application.ExecutablePath));
                     Hud.Log("[环境] 跟随开关=" + (Style.AutoGame ? 1 : 0) + " 进程名单=" + gameProcs
+                        + " 排除=" + (Style.GameSkip ?? "")
                         + " 分支 电台=" + (Style.BrRadio ? 1 : 0) + " 路人=" + (Style.BrNpc ? 1 : 0)
                         + " 警用=" + (Style.PoliceOn ? 1 : 0) + " 歌词=" + (Style.MusicOn ? 1 : 0)
                         + " 多路=" + (Style.MultiLane ? 1 : 0) + " 引擎进程=" + (worker != null ? 1 : 0));
@@ -14503,9 +15108,9 @@ static class Program
                 Style.AutoGame = !Style.AutoGame;
                 Style.Raise();
                 try { settings.SyncAutoGame(); } catch { }
-                Say("跟随游戏: " + (Style.AutoGame ? "开" : "关（常驻）"));
+                Say("仅游戏内显示: " + (Style.AutoGame ? "开" : "关（常驻）"));
                 if (!Style.AutoGame) showHud();   // 切常驻：立刻把 HUD 放出来
-                try { h.ShowCaption("", "跟随游戏：" + (Style.AutoGame ? "开" : "关"), Worker.NowUs() + 2500000); } catch { }
+                try { h.ShowCaption("", "仅游戏内显示：" + (Style.AutoGame ? "开" : "关"), Worker.NowUs() + 2500000); } catch { }
             };
             // Shift+F6：只演示「多行叠字」——警用追加条 3 行 + 路人 2 行，直接一次铺开
             // 按一次开、再按一次才关；不自动消失
@@ -15085,6 +15690,53 @@ static class Program
                 };
                 c1.Start();
             }
+            if (snapTest)
+            {
+                var st = new System.Windows.Forms.Timer { Interval = 2600 };
+                st.Tick += (s8, e8) =>
+                {
+                    st.Stop(); st.Dispose();
+                    try
+                    {
+                        var la = Hud.EnsureLane("npc", Style.SubSize, "top");
+                        var lb = Hud.EnsureLane("npc2", Style.SubSize, "top");
+                        la.ShowCaption("路人A：测试甲", "lane a test", 600000);
+                        lb.ShowCaption("路人B：测试乙", "lane b test", 600000);
+                        var st2 = new System.Windows.Forms.Timer { Interval = 1200 };
+                        st2.Tick += (s9, e9) =>
+                        {
+                            st2.Stop(); st2.Dispose();
+                            try
+                            {
+                                var A = Hud.Lane("npc"); var B = Hud.Lane("npc2");
+                                Hud.Log("[snap测试] A=" + A.AppliedRect + " B=" + B.AppliedRect);
+                                int nx = A.AppliedLeft, ny = A.AppliedTop + A.AppliedH + 4;
+                                int got = B.SnapTest(nx, ny);
+                                Hud.Log("[snap测试] 挪到A正下方(4px) 问 -> target=" + (B.SnapTarget ?? "(无)") + " gotY=" + got + " 期望 " + ny);
+                                int nyx = A.AppliedTop - B.AppliedH - 500;
+                                int gotx = B.SnapTest(A.AppliedLeft + 6, nyx);
+                                Hud.Log("[snap测试] 左右对齐 问 x=" + (A.AppliedLeft + 6) + " -> gotX=" + B.SnapGotX + " 期望≈" + A.AppliedLeft + " (A 左 " + A.AppliedLeft + ")");
+                                int ny2 = A.AppliedTop - B.AppliedH - 4;
+                                int got2 = B.SnapTest(nx, ny2);
+                                Hud.Log("[snap测试] 挪到A正上方(4px) 问 -> target=" + (B.SnapTarget ?? "(无)") + " gotY=" + got2 + " 期望 " + ny2);
+                                // 再把依附真的套一遍，验证「记下来之后渲染出来的位置」也贴对
+                                Style.SetAttach("lane_npc2", "lane_npc", "down");
+                                B.ApplyStyle();
+                                Hud.Log("[snap测试] 套用 down -> B=" + B.AppliedRect + "（A 底边 " + (A.AppliedTop + A.AppliedH) + "）");
+                                Style.SetAttach("lane_npc2", "lane_npc", "up");
+                                B.ApplyStyle();
+                                Hud.Log("[snap测试] 套用 up   -> B=" + B.AppliedRect + "（A 顶边 " + A.AppliedTop + "）");
+                                Style.ClearAttach("lane_npc2");
+                                B.ApplyStyle();
+                            }
+                            catch (Exception ex9) { Hud.Log("[snap测试] 异常 " + ex9.Message); }
+                        };
+                        st2.Start();
+                    }
+                    catch (Exception ex8) { Hud.Log("[snap测试] 建条失败 " + ex8.Message); }
+                };
+                st.Start();
+            }
             if (pallTest)
             {
                 var pt = new System.Windows.Forms.Timer { Interval = 2500 };
@@ -15311,7 +15963,7 @@ static class Program
             if (worker == null) return 3;
             Say("运行中…… 电台开始播报后应出现中文字幕。Ctrl+C 退出。");
             var done = new ManualResetEvent(false);
-            Console.CancelKeyPress += (s, e) => { e.Cancel = true; done.Set(); };
+            try { Console.CancelKeyPress += (s, e) => { e.Cancel = true; done.Set(); }; } catch { }
             done.WaitOne();
         }
 
@@ -15610,18 +16262,27 @@ static class Program
                 if (path.Length > 0 && selfRoot.Length > 0
                     && path.StartsWith(selfRoot + "\\", StringComparison.OrdinalIgnoreCase)) continue;   // 自己这套目录里的东西，一律不算游戏
                 bool scriptHost = IsScriptHost(n);   // python.exe 这类宿主永远不是游戏本体
+                // 启动器/更新器常驻：伏特加就是 vodka-launcher 开着、游戏另起 vodka.exe。
+                // 不排掉的话启动器一直被当成游戏本体，跟随永远为真，字幕既不出现也不收起。
+                if (IsLauncherName(n))
+                {
+                    bool wildcard = false;
+                    foreach (var cand in names)
+                        if ((cand.IndexOf('*') >= 0 || cand.IndexOf('?') >= 0) && NameHit(n, cand)) { wildcard = true; break; }
+                    if (!wildcard) continue;
+                }
                 foreach (var cand in names)
                 {
-                    if (NameHit(n, cand)) { Style.GameHwnd = SafeHwnd(p); Hud.Log("[跟随] 命中依据 进程名 " + n + " 含 " + cand); NoteGameHit(n); return true; }
+                    if (NameHit(n, cand)) { Style.GameHwnd = SafeHwnd(p); NoteFollowReason("进程名 " + n + " 含 " + cand); NoteGameHit(n); return true; }
                     // 有些启动器 exe 名是随机串（jaxe / 各站私有组），改按所在目录匹配一次
-                    if (!scriptHost && path.Length > 0 && NameHit(path, cand) && cand.Length >= 4) { Style.GameHwnd = SafeHwnd(p); Hud.Log("[跟随] 命中依据 路径 " + path + " 含 " + cand); NoteGameHit(n); return true; }
+                    if (!scriptHost && path.Length > 0 && NameHit(path, cand) && cand.Length >= 4) { Style.GameHwnd = SafeHwnd(p); NoteFollowReason("路径 " + path + " 含 " + cand); NoteGameHit(n); return true; }
                 }
                 string title = p.MainWindowTitle;
                 if (!string.IsNullOrEmpty(title) && titles.Count > 0 && !IsDeskApp(n) && IsBigWindow(p.MainWindowHandle))
                     foreach (var cand in titles)
                         if (cand.Length >= 4 && title.IndexOf(cand, StringComparison.OrdinalIgnoreCase) >= 0)
                         {
-                            Hud.Log("[跟随] 命中依据 标题「" + title + "」含「" + cand + "」进程 " + n);
+                            NoteFollowReason("标题「" + title + "」含「" + cand + "」进程 " + n);
                             Style.GameHwnd = SafeHwnd(p); NoteGameHit(n);   // 字幕贴游戏所在那块屏要用
                             return true;
                         }
@@ -15630,7 +16291,29 @@ static class Program
             finally { try { p.Dispose(); } catch { } }
         }
         // 游戏没了就把句柄清掉：字幕留在最后出现的那块屏，不会自己跳回主屏
-        if (Style.GameProcHit.Length > 0) { Style.GameProcHit = ""; try { Hud.Log("[跟随] 游戏进程已全部消失"); } catch { } } Style.GameHwnd = IntPtr.Zero;
+        if (Style.GameProcHit.Length > 0) { Style.GameProcHit = ""; lastFollowReason = ""; try { Hud.Log("[跟随] 游戏进程已全部消失"); } catch { } } Style.GameHwnd = IntPtr.Zero;
+        return false;
+    }
+
+    // 命中依据只在变化时记一行：以前每次 2 秒扫描都打，日志一天涨几十兆
+    static string lastFollowReason = "";
+    static void NoteFollowReason(string why)
+    {
+        if (string.Equals(lastFollowReason, why, StringComparison.Ordinal)) return;
+        lastFollowReason = why;
+        try { Hud.Log("[跟随] 命中依据 " + why); } catch { }
+    }
+
+    // 进程名里带 排除名单 的词就不算游戏本体（launcher / updater / patcher / installer）
+    static bool IsLauncherName(string n)
+    {
+        if (string.IsNullOrEmpty(n)) return false;
+        string s = n.ToLowerInvariant();
+        foreach (var raw in (Style.GameSkip ?? "").Split(','))
+        {
+            string t = raw.Trim().ToLowerInvariant();
+            if (t.Length > 0 && s.IndexOf(t, StringComparison.Ordinal) >= 0) return true;
+        }
         return false;
     }
 
@@ -15720,6 +16403,7 @@ static class Program
                     string n = p.ProcessName;
                     if (n.Equals(self, StringComparison.OrdinalIgnoreCase)) continue;
                     if (IsDeskApp(n)) continue;
+                    if (IsLauncherName(n)) continue;   // 启动器窗口不是游戏窗口，别抓进名单
                     var r = new Win32.RECT();
                     if (!Win32.GetWindowRect(p.MainWindowHandle, out r)) continue;
                     int w = r.R - r.L, hh = r.B - r.T;
@@ -15779,7 +16463,561 @@ static class Program
 }
 
 
+// ================= 启动器快捷方式：先开插件，再开启动器 =================
+// 为什么做这个：GtaSub 靠「进程在不在跑」决定要不要出字幕，插件自己必须先活着。
+// 而有些启动器（比如伏特加 vodka-launcher.exe）是 GUI 直接拉游戏、不执行任何外部脚本，
+// 没有地方挂「开游戏前先把插件拉起来」的钩子。那就反过来做：快捷方式先起插件，
+// 插件站稳之后自己再把启动器拉起来（--launch 参数）。
+static class LauncherLink
+{
+    public const string LinkName = "启动 GTA6（带字幕）.lnk";
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool QueryFullProcessImageName(IntPtr h, int flags, StringBuilder buf, ref int size);
+
+    static string IniFile()
+    {
+        try { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "GtaSub.ini"); }
+        catch { return ""; }
+    }
+
+    static void Remember(string exe)
+    {
+        Style.LauncherExe = exe ?? "";
+        try
+        {
+            string p = IniFile();
+            if (p.Length > 0 && File.Exists(p)) Program.SetIniKey(p, "launcher_exe", Style.LauncherExe);
+        }
+        catch { }
+    }
+
+    static void RememberArgs(string a)
+    {
+        Style.LauncherArgs = a ?? "";
+        try
+        {
+            string p = IniFile();
+            if (p.Length > 0 && File.Exists(p)) Program.SetIniKey(p, "launcher_args", Style.LauncherArgs);
+        }
+        catch { }
+    }
+
+    public static string LinkPath()
+    {
+        try
+        {
+            string d = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            if (!string.IsNullOrEmpty(d) && Directory.Exists(d)) return Path.Combine(d, LinkName);
+        }
+        catch { }
+        try
+        {
+            string d2 = Path.Combine(Environment.GetEnvironmentVariable("USERPROFILE") ?? "", "Desktop");
+            if (Directory.Exists(d2)) return Path.Combine(d2, LinkName);
+        }
+        catch { }
+        return "";
+    }
+
+    public static bool HasLink()
+    {
+        string p = LinkPath();
+        return p.Length > 0 && File.Exists(p);
+    }
+
+    // 按 pid 取 exe 全路径：不用 MainModule，64/32 位和权限问题都绕开
+    public static string ExeOfPid(int pid)
+    {
+        IntPtr hp = OpenProcess(0x1000, false, (uint)pid);   // QUERY_LIMITED_INFORMATION
+        if (hp == IntPtr.Zero) return "";
+        try
+        {
+            var sb = new StringBuilder(1024);
+            int size = sb.Capacity;
+            if (QueryFullProcessImageName(hp, 0, sb, ref size)) return sb.ToString(0, size);
+        }
+        catch { }
+        finally { try { CloseHandle(hp); } catch { } }
+        return "";
+    }
+
+    // 当前前台窗口是哪个程序：拾取启动器时用（按按钮那一刻前台是设置窗自己，所以要倒计时）
+    public static string ForegroundExe()
+    {
+        try
+        {
+            IntPtr hw = Win32.GetForegroundWindow();
+            if (hw == IntPtr.Zero) return "";
+            uint pid;
+            Win32.GetWindowThreadProcessId(hw, out pid);
+            if (pid == 0) return "";
+            return ExeOfPid((int)pid);
+        }
+        catch { return ""; }
+    }
+
+    // 生成 .lnk：目标就是本插件自己，带 --launch / --launch-args
+    public static bool Create(string launcherExe, string launcherArgs, out string err)
+    {
+        err = null;
+        string lp = LinkPath();
+        if (lp.Length == 0) { err = "找不到桌面目录"; return false; }
+        if (string.IsNullOrEmpty(launcherExe) || !File.Exists(launcherExe)) { err = "启动器程序不存在，先拾取或浏览选一个"; return false; }
+        string la = (launcherArgs ?? "").Trim();
+        if (la.IndexOf('"') >= 0) { err = "参数里别带英文双引号，会截断"; return false; }
+        string self = Application.ExecutablePath;
+        string argLine = "--launch " + (char)34 + launcherExe + (char)34
+            + (la.Length > 0 ? " --launch-args " + (char)34 + la + (char)34 : "");
+        try
+        {
+            Type t = Type.GetTypeFromProgID("WScript.Shell");
+            if (t == null) { err = "系统里没有 WScript.Shell，建不了 .lnk"; return false; }
+            object sh = Activator.CreateInstance(t);
+            var MI = System.Reflection.BindingFlags.InvokeMethod;
+            var SP = System.Reflection.BindingFlags.SetProperty;
+            object lnk = t.InvokeMember("CreateShortcut", MI, null, sh, new object[] { lp });
+            Type lt = lnk.GetType();
+            lt.InvokeMember("TargetPath", SP, null, lnk, new object[] { self });
+            lt.InvokeMember("Arguments", SP, null, lnk, new object[] { argLine });
+            lt.InvokeMember("WorkingDirectory", SP, null, lnk, new object[] { Path.GetDirectoryName(self) });
+            try
+            {
+                string ico = Path.Combine(Path.GetDirectoryName(self), "gtasub.ico");
+                if (File.Exists(ico)) lt.InvokeMember("IconLocation", SP, null, lnk, new object[] { ico });
+            }
+            catch { }
+            lt.InvokeMember("Description", SP, null, lnk, new object[] { "先启动 GtaSub，再打开游戏启动器" });
+            lt.InvokeMember("Save", MI, null, lnk, null);
+            if (!File.Exists(lp)) { err = "保存后桌面没出现快捷方式"; return false; }
+            return true;
+        }
+        catch (Exception ex) { err = ex.Message; return false; }
+    }
+
+    public static bool Delete(out string err)
+    {
+        err = null;
+        string lp = LinkPath();
+        try { if (lp.Length > 0 && File.Exists(lp)) File.Delete(lp); return true; }
+        catch (Exception ex) { err = ex.Message; return false; }
+    }
+
+    public static void Show(Form owner)
+    {
+        float s = 1f;
+        try
+        {
+            var wa = Screen.PrimaryScreen.WorkingArea;
+            s = UiScale.Compute(wa, owner != null ? UiScale.Dpi(owner) : 96f);
+        }
+        catch { s = 1f; }
+        if (s < 0.85f) s = 0.85f;
+        if (s > 1.8f) s = 1.8f;
+
+        Func<int, int> S = delegate(int v) { return (int)Math.Round(v * s); };
+
+        var f = new Form();
+        f.Text = "启动器快捷方式";
+        f.FormBorderStyle = FormBorderStyle.FixedDialog;
+        f.StartPosition = FormStartPosition.CenterParent;
+        f.MaximizeBox = false;
+        f.MinimizeBox = false;
+        f.ShowInTaskbar = false;
+        f.ClientSize = new Size(S(520), S(356));
+        f.BackColor = Color.FromArgb(30, 32, 38);
+        f.ForeColor = Color.FromArgb(228, 231, 237);
+        f.Font = owner != null ? owner.Font : SystemFonts.DefaultFont;
+
+        Color ink = Color.FromArgb(228, 231, 237);
+        Color dim = Color.FromArgb(150, 158, 172);
+        Color accent = Color.FromArgb(120, 180, 255);
+
+        Func<string, int, int, int, int, Color, FontStyle, Label> MkL =
+            delegate(string txt, int x, int y, int w, int h, Color c, FontStyle fs)
+            {
+                var l = new Label
+                {
+                    Text = txt, AutoSize = false,
+                    Bounds = new Rectangle(S(x), S(y), S(w), S(h)),
+                    ForeColor = c,
+                    Font = new Font(f.Font.FontFamily, f.Font.Size, fs),
+                    TextAlign = ContentAlignment.TopLeft
+                };
+                f.Controls.Add(l);
+                return l;
+            };
+
+        Func<string, int, int, int, int, Button> MkB =
+            delegate(string txt, int x, int y, int w, int h)
+            {
+                var b = new Button
+                {
+                    Text = txt,
+                    Bounds = new Rectangle(S(x), S(y), S(w), S(h)),
+                    FlatStyle = FlatStyle.Flat,
+                    BackColor = Color.FromArgb(46, 50, 58),
+                    ForeColor = ink,
+                    Font = f.Font,
+                    UseVisualStyleBackColor = false
+                };
+                b.FlatAppearance.BorderColor = Color.FromArgb(70, 76, 88);
+                f.Controls.Add(b);
+                return b;
+            };
+
+        MkL("点一下 = 先起插件，再开启动器，把两次点击合成一次。", 12, 12, 496, 24, ink, FontStyle.Bold);
+        MkL("什么时候必须用：启动器是 GUI 直接拉游戏（伏特加这种），挂不进钩子；或者是命令行带参数开的 —— 目标和参数填进来就行。",
+            12, 38, 496, 44, dim, FontStyle.Regular);
+
+        MkL("启动器 / 命令行", 12, 90, 96, 24, ink, FontStyle.Regular);
+        var box = new TextBox
+        {
+            Bounds = new Rectangle(S(110), S(88), S(294), S(26)),
+            Text = Style.LauncherExe ?? "",
+            BackColor = Color.FromArgb(22, 24, 29),
+            ForeColor = ink,
+            BorderStyle = BorderStyle.FixedSingle,
+            Font = f.Font
+        };
+        f.Controls.Add(box);
+
+        MkL("参数（可空）", 12, 122, 96, 24, ink, FontStyle.Regular);
+        var argBox = new TextBox
+        {
+            Bounds = new Rectangle(S(110), S(120), S(294), S(26)),
+            Text = Style.LauncherArgs ?? "",
+            BackColor = Color.FromArgb(22, 24, 29),
+            ForeColor = ink,
+            BorderStyle = BorderStyle.FixedSingle,
+            Font = f.Font
+        };
+        f.Controls.Add(argBox);
+        MkL("留空＝直接运行目标；.exe / .cmd / .bat / .ps1 都认。参数里不要带英文双引号。",
+            12, 150, 496, 22, dim, FontStyle.Regular);
+
+        var status = MkL("", 12, 216, 496, 76, dim, FontStyle.Regular);
+        status.AutoEllipsis = false;
+
+        var pick = MkB("拾取窗口…", 410, 86, 98, 28);
+        var browse = MkB("浏览…", 12, 178, 86, 28);
+        var mk = MkB("创建桌面快捷方式", 104, 178, 172, 28);
+        var del = MkB("删除快捷方式", 282, 178, 122, 28);
+        var close = MkB("关闭", 430, 318, 78, 28);
+        mk.BackColor = Color.FromArgb(56, 92, 148);
+        mk.FlatAppearance.BorderColor = accent;
+
+        Func<bool> refresh = delegate()
+        {
+            bool has = HasLink();
+            del.Enabled = has;
+            status.Text = has
+                ? "桌面上已有：" + LinkName + "   —— 以后开游戏点它。"
+                : "桌面上还没有快捷方式，点「创建桌面快捷方式」。";
+            if (has)
+            {
+                string cur = Style.LauncherExe ?? "";
+                string a = Style.LauncherArgs ?? "";
+                if (cur.Length > 0) status.Text += Environment.NewLine + "会打开：" + cur + (a.Length > 0 ? "  参数：" + a : "");
+            }
+            return has;
+        };
+
+        pick.Click += delegate
+        {
+            int left = 3;
+            var tm = new System.Windows.Forms.Timer();
+            tm.Interval = 1000;
+            tm.Tick += delegate
+            {
+                left--;
+                if (left > 0) { status.Text = "现在切到启动器窗口，保持 3 秒…… " + left; return; }
+                tm.Stop();
+                tm.Dispose();
+                string exe = ForegroundExe();
+                if (exe.Length == 0)
+                {
+                    status.Text = "没抓到前台窗口（可能权限不够）。用「浏览…」直接选启动器 exe。";
+                    return;
+                }
+                box.Text = exe;
+                Remember(exe);
+                status.Text = "已记录启动器：" + exe + Environment.NewLine + "确认无误后点「创建桌面快捷方式」。";
+                try { Hud.Log("[启动器] 拾取到 " + exe); } catch { }
+            };
+            status.Text = "现在切到启动器窗口，保持 3 秒…… 3";
+            tm.Start();
+        };
+
+        browse.Click += delegate
+        {
+            using (var d = new OpenFileDialog())
+            {
+                d.Title = "选择游戏启动器程序";
+                d.Filter = "程序 (*.exe)|*.exe|所有文件 (*.*)|*.*";
+                try { if (!string.IsNullOrEmpty(box.Text)) d.InitialDirectory = Path.GetDirectoryName(box.Text); } catch { }
+                if (d.ShowDialog(f) == DialogResult.OK)
+                {
+                    box.Text = d.FileName;
+                    Remember(d.FileName);
+                    refresh();
+                    status.Text = "已记录启动器：" + d.FileName;
+                }
+            }
+        };
+
+        mk.Click += delegate
+        {
+            string exe = (box.Text ?? "").Trim().Trim((char)34);
+            string a = (argBox.Text ?? "").Trim();
+            Remember(exe);
+            RememberArgs(a);
+            string err;
+            if (Create(exe, a, out err))
+            {
+                refresh();
+                status.Text = "建好了：「" + LinkName + "」在桌面上。" + Environment.NewLine
+                    + "以后开游戏就点这个图标，别点启动器原来的。";
+                try { Hud.Log("[启动器] 已创建桌面快捷方式 -> " + exe + (a.Length > 0 ? "  参数：" + a : "")); } catch { }
+            }
+            else
+            {
+                status.Text = "创建失败：" + err;
+                try { Hud.Log("[启动器] 创建快捷方式失败：" + err); } catch { }
+            }
+        };
+
+        del.Click += delegate
+        {
+            string err;
+            if (Delete(out err)) { refresh(); status.Text = "已删除桌面快捷方式。"; }
+            else status.Text = "删除失败：" + err;
+        };
+
+        close.Click += delegate { f.Close(); };
+
+        refresh();
+        try { Theme2.Apply(f); } catch { }
+        f.ShowDialog(owner);
+    }
+}
 
 
+// ================= 游戏内热键设置 =================
+// 为什么单独开一窗：系统页已经塞了六开关 + 显示模式 + 三按钮，再摊七个录制框就成墙了。
+// 这里的键是「游戏跑着的时候按」，跟前台焦点无关（RegisterHotKey 是全局的），
+// 留空 = 这个键不注册，按了不会有任何反应，冲突的场合也能直接关掉别人占用的那个。
+static class HotkeyForm
+{
+    static readonly string[] Names = new string[] { "字幕总开关", "打开设置", "歌词开关", "仅游戏内显示", "英文歌词", "多路演示", "自由布局" };
+    static readonly string[] Keys7 = new string[] { "hot_caption", "hot_settings", "hot_music", "hot_follow", "hot_english", "hot_demo", "hot_layout" };
 
+    // 界面从上到下按默认键位从小到大排（F5、F6、F7、F8、F9、F10、F11），
+    // 但 Names/Keys7/HotValues 那套逻辑序动不得（Hud 的 HOTKEY_ID+i 是对着它注册的）。
+    // 所以只加一层映射：第 i 行显示的是逻辑第 Slot[i] 项。
+    static readonly int[] Slot = new int[] { 6, 5, 0, 1, 2, 3, 4 };
 
+    // "D1" 这类枚举名显示成 "1"，看着像人话
+    static string ToNice(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return "";
+        string[] arr = s.Split('+');
+        for (int i = 0; i < arr.Length; i++)
+        {
+            string p = arr[i].Trim();
+            if (p.Length == 2 && (p[0] == 'D' || p[0] == 'd') && char.IsDigit(p[1])) arr[i] = p.Substring(1);
+            else arr[i] = p;
+        }
+        return string.Join("+", arr);
+    }
+
+    // 存之前还原成 Keys 能解析的名字
+    static string ToRaw(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return "";
+        string[] arr = s.Split('+');
+        for (int i = 0; i < arr.Length; i++)
+        {
+            string p = arr[i].Trim();
+            if (p.Length == 1 && char.IsDigit(p[0])) arr[i] = "D" + p;
+            else arr[i] = p;
+        }
+        return string.Join("+", arr);
+    }
+
+    public static void Show(Form owner)
+    {
+        float s = 1f;
+        try
+        {
+            var wa = Screen.PrimaryScreen.WorkingArea;
+            s = UiScale.Compute(wa, owner != null ? UiScale.Dpi(owner) : 96f);
+        }
+        catch { s = 1f; }
+        if (s < 0.85f) s = 0.85f;
+        if (s > 1.8f) s = 1.8f;
+        Func<int, int> S = delegate(int v) { return (int)Math.Round(v * s); };
+
+        var f = new Form();
+        f.Text = "游戏内热键";
+        f.FormBorderStyle = FormBorderStyle.FixedDialog;
+        f.StartPosition = FormStartPosition.CenterParent;
+        f.MaximizeBox = false;
+        f.MinimizeBox = false;
+        f.ShowInTaskbar = false;
+        f.ClientSize = new Size(S(470), S(388));
+        f.BackColor = Color.FromArgb(30, 32, 38);
+        f.ForeColor = Color.FromArgb(228, 231, 237);
+        f.Font = owner != null ? owner.Font : SystemFonts.DefaultFont;
+
+        Color ink = Color.FromArgb(228, 231, 237);
+        Color dim = Color.FromArgb(150, 158, 172);
+        Color accent = Color.FromArgb(120, 180, 255);
+
+        Func<string, int, int, int, int, Color, FontStyle, Label> MkL =
+            delegate(string txt, int x, int y, int w, int h, Color c, FontStyle fs)
+            {
+                var l = new Label
+                {
+                    Text = txt, AutoSize = false,
+                    Bounds = new Rectangle(S(x), S(y), S(w), S(h)),
+                    ForeColor = c,
+                    Font = new Font(f.Font.FontFamily, f.Font.Size, fs),
+                    TextAlign = ContentAlignment.TopLeft
+                };
+                f.Controls.Add(l);
+                return l;
+            };
+
+        Func<string, int, int, int, int, Button> MkB =
+            delegate(string txt, int x, int y, int w, int h)
+            {
+                var b = new Button
+                {
+                    Text = txt,
+                    Bounds = new Rectangle(S(x), S(y), S(w), S(h)),
+                    FlatStyle = FlatStyle.Flat,
+                    BackColor = Color.FromArgb(46, 50, 58),
+                    ForeColor = ink,
+                    Font = f.Font,
+                    UseVisualStyleBackColor = false
+                };
+                b.FlatAppearance.BorderColor = Color.FromArgb(70, 76, 88);
+                f.Controls.Add(b);
+                return b;
+            };
+
+        MkL("点一下框，再按你想用的组合键。", 12, 12, 446, 24, ink, FontStyle.Bold);
+        MkL("Backspace 或 Esc 清空这个框 = 关掉这个键，按了不会有反应。留空的键不占用系统。",
+            12, 38, 446, 40, dim, FontStyle.Regular);
+
+        string[] cur = Hud.HotValues();
+        var boxes = new TextBox[7];
+        for (int i = 0; i < 7; i++)
+        {
+            int y = 84 + i * 34;
+            MkL(Names[Slot[i]], 12, y + 3, 92, 22, ink, FontStyle.Regular);
+            var b = new TextBox
+            {
+                Bounds = new Rectangle(S(124), S(y), S(184), S(26)),
+                Text = ToNice(cur[Slot[i]] ?? ""),
+                BackColor = Color.FromArgb(22, 24, 29),
+                ForeColor = ink,
+                BorderStyle = BorderStyle.FixedSingle,
+                Font = f.Font,
+                ReadOnly = true,
+                TextAlign = HorizontalAlignment.Center
+            };
+            int idx = i;
+            b.KeyDown += delegate(object s2, KeyEventArgs e2)
+            {
+                e2.SuppressKeyPress = true;
+                e2.Handled = true;
+                if (e2.KeyCode == Keys.Back || e2.KeyCode == Keys.Delete || e2.KeyCode == Keys.Escape)
+                {
+                    boxes[idx].Text = "";
+                    return;
+                }
+                if (e2.KeyCode == Keys.ShiftKey || e2.KeyCode == Keys.ControlKey || e2.KeyCode == Keys.Menu) return;
+                var ps = new List<string>();
+                if (e2.Control) ps.Add("Ctrl");
+                if (e2.Alt) ps.Add("Alt");
+                if (e2.Shift) ps.Add("Shift");
+                ps.Add(e2.KeyCode.ToString());
+                boxes[idx].Text = ToNice(string.Join("+", ps.ToArray()));
+            };
+            b.Enter += delegate { try { b.SelectionLength = 0; b.SelectionStart = b.Text.Length; } catch { } };
+            f.Controls.Add(b);
+            boxes[i] = b;
+        }
+
+        var status = MkL("", 12, 316, 446, 22, dim, FontStyle.Regular);
+
+        var reset = MkB("恢复默认", 12, 346, 110, 30);
+        var ok = MkB("确定", 264, 346, 90, 30);
+        var cancel = MkB("取消", 364, 346, 90, 30);
+        ok.BackColor = Color.FromArgb(56, 92, 148);
+        ok.FlatAppearance.BorderColor = accent;
+
+        reset.Click += delegate
+        {
+            string[] d = new string[] { "Shift+F7", "Shift+F8", "Shift+F9", "Shift+F10", "Shift+F11", "Shift+F6", "Shift+F5" };
+            for (int i = 0; i < 7; i++) boxes[i].Text = ToNice(d[Slot[i]]);
+            status.Text = "已填回默认组合（还没保存，点确定才生效）。";
+        };
+
+        ok.Click += delegate
+        {
+            string[] vals = new string[7];
+            for (int i = 0; i < 7; i++) vals[Slot[i]] = ToRaw((boxes[i].Text ?? "").Trim());
+
+            for (int i = 0; i < 7; i++)
+            {
+                if (vals[i].Length == 0) continue;
+                uint mz, vz;
+                if (!Hud.ParseHotkey(vals[i], out mz, out vz))
+                {
+                    status.Text = "「" + Names[i] + "」这个组合认不出来：" + ToNice(vals[i]);
+                    return;
+                }
+                for (int j = i + 1; j < 7; j++)
+                {
+                    if (vals[j].Length == 0) continue;
+                    if (string.Equals(vals[i], vals[j], StringComparison.OrdinalIgnoreCase))
+                    {
+                        status.Text = "「" + Names[i] + "」和「" + Names[j] + "」是同一个键：" + ToNice(vals[i]) + "，改一个或清空一个。";
+                        return;
+                    }
+                }
+            }
+
+            Hud.SetHotValues(vals);
+            try
+            {
+                string ini = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "GtaSub.ini");
+                bool touched = false;
+                for (int i = 0; i < 7; i++)
+                {
+                    if (!string.Equals((cur[i] ?? ""), vals[i], StringComparison.Ordinal))
+                    {
+                        try { Program.SetIniKey(ini, Keys7[i], vals[i].Length == 0 ? "off" : vals[i]); touched = true; } catch { }
+                    }
+                }
+                if (touched) { try { Hud.Log("[热键] 已更新：" + string.Join(" ", vals)); } catch { } }
+            }
+            catch { }
+            try { Hud.ReloadHotkeys(); } catch { }
+            try { if (Hud.HotkeyHost == null) Hud.Log("[热键] 主 HUD 还没建，下次启动才生效"); } catch { }
+            f.Close();
+        };
+
+        cancel.Click += delegate { f.Close(); };
+
+        try { Theme2.Apply(f); } catch { }
+        f.ShowDialog(owner);
+    }
+}
