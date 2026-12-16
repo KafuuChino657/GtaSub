@@ -26,8 +26,8 @@ GtaSub 下载说明（2026-12-16 更新）
 【必须先下的两个】
 
   1. GtaSub_v1.6.3.zip              0.59 MB   主程序（GtaSub.exe + GtaSub.ini + 说明 + 源码）
-                                               SHA256 75961409cb3fe8daa65aa2fd0bd7c663
-                                                      0c721566bb8f7e4208d36085fc02e893
+                                               SHA256 0e7846f4d6664b9273ddbced466d684efa
+                                                      4f1dd6ad1f030da4328105035f8214
   2. GtaSub_Engine_1.6.2.zip        96.0 MB   引擎（GameSub：runtime / app / libs / ui）
                                                内含死亡/被捕清卡（wasted/busted 音效触发）
                                                engine-build.txt = 「GtaSub 插件引擎 1.6.2 build 6」
