@@ -13447,7 +13447,7 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
 
 static class Program
 {
-    public const string Ver = "1.6.3";   // 版本号：发出去之后更新只换 exe，这里能看出对方跑的是哪版
+    public const string Ver = "1.6.4";   // 版本号：发出去之后更新只换 exe，这里能看出对方跑的是哪版
     // 引擎 resources.json 的绝对路径：客户端要拿它旁边的 npc/speaker_keys.json
     public static string ResourcesFile = "";
 
