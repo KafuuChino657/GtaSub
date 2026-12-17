@@ -1,13 +1,13 @@
 GtaSub 下载说明（2026-12-16 更新）
 ================================================================================
 
-这一版是 1.6.3 版插件，引擎仍是 1.6.2 build 6（本版未变）。
+这一版是 1.6.4 版插件，引擎仍是 1.6.2 build 6（本版未变）。
 主程序 1 个（自动更新版），引擎代码包、引擎补丁和库包沿用 1.6.2 的文件。
 
   两个下载渠道：
 
   · GitHub Releases（快，不占网盘流量）：
-    https://github.com/k1447266100-alt/GtaSub/releases/tag/v1.6.3
+    https://github.com/k1447266100-alt/GtaSub/releases/tag/v1.6.4
     这里有：主程序（引擎代码包和补丁在 v1.6.2 页）
 
   · 百度网盘（全套都在）：
@@ -25,7 +25,7 @@ GtaSub 下载说明（2026-12-16 更新）
 
 【必须先下的两个】
 
-  1. GtaSub_v1.6.3.zip              0.59 MB   主程序（GtaSub.exe + GtaSub.ini + 说明 + 源码）
+  1. GtaSub_v1.6.4.zip              0.59 MB   主程序（GtaSub.exe + GtaSub.ini + 说明 + 源码）
                                                SHA256 0e7846f4d6664b9273ddbced466d684efa
                                                       4f1dd6ad1f030da4328105035f8214
   2. GtaSub_Engine_1.6.2.zip        96.0 MB   引擎（GameSub：runtime / app / libs / ui）
@@ -97,10 +97,10 @@ GtaSub 下载说明（2026-12-16 更新）
 
 【升级怎么升】
 
-  · 只换主程序：下新的 GtaSub_v1.6.3.zip，只覆盖 GtaSub.exe，**不要覆盖 GtaSub.ini**
+  · 只换主程序：下新的 GtaSub_v1.6.4.zip，只覆盖 GtaSub.exe，**不要覆盖 GtaSub.ini**
     （ini 里是你的字号、颜色、位置、路径）。
   · 引擎和库这一版都不用动（死亡/被捕清卡等已包含在 1.6.2 build 6 里）。
-  · 升级后重启 GtaSub，日志里 `[环境] 版本=1.6.3` 就对了。
+  · 升级后重启 GtaSub，日志里 `[环境] 版本=1.6.4` 就对了。
 
 
 【这一版修了什么】
