@@ -7796,10 +7796,10 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
         var rowColor = new Color[h];
         for (int i = 0; i < h; i++) rowColor[i] = Color.White;
         int y0 = h, y1 = -1, x0 = w, x1 = -1;
-        for (int r = 0; r < rects.Count && r < colors.Count; r++)
+        int nRects = Math.Min(rects.Count, colors.Count);
+        for (int r = 0; r < nRects; r++)
         {
-            // rects 记的是字的本体，不含描边：这里统一多留 16px，
-            // 描边再粗也不会被裁掉（原来全幅扫描看不出这个问题）
+            // rects 记的是字的本体，不含描边：扫描范围统一多留 16px，描边再粗也不会被裁掉
             int t = Math.Max(0, (int)Math.Floor(rects[r].Top) - 16);
             int b = Math.Min(h - 1, (int)Math.Ceiling(rects[r].Bottom) + 16);
             int l = Math.Max(0, (int)Math.Floor(rects[r].Left) - 16);
@@ -7808,7 +7808,22 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
             if (b > y1) y1 = b;
             if (l < x0) x0 = l;
             if (rt > x1) x1 = rt;
-            for (int y = t; y <= b; y++) rowColor[y] = colors[r];
+        }
+        // 按每行文字自身占用的纵向范围分配颜色：以前把每个 rect 上下各扩 16px 直接覆盖 rowColor，
+        // 1080p 下本句的绿色会覆盖到紧挨着的上/下句几行像素上（颜色串到邻句）。现在只有 y 落在
+        // 某条文字本体范围里才用它的颜色，重叠时取离该行中心最近的，范围外保持默认色。
+        for (int y = 0; y < h; y++)
+        {
+            int best = -1;
+            float bestDist = float.MaxValue;
+            for (int r = 0; r < nRects; r++)
+            {
+                RectangleF rr = rects[r];
+                if (y < rr.Top - 1.5f || y > rr.Bottom + 1.5f) continue;
+                float d = Math.Abs(y - (rr.Top + rr.Bottom) * 0.5f);
+                if (d < bestDist) { bestDist = d; best = r; }
+            }
+            rowColor[y] = best >= 0 ? colors[best] : Color.White;
         }
         var rect = new Rectangle(0, 0, w, h);
         var df = maskFill.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
@@ -9284,8 +9299,8 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
                 go.Clear(Color.Black);
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 go.SmoothingMode = SmoothingMode.AntiAlias;
-                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
-                go.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                go.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
                 if (visibleOn && (Style.MusicOn || Hud.MusicPreviewOn) && cur != null)
                 {
                     Draw(g, go, rects, cols, w, h, true);    // 先画上/下句
@@ -10109,7 +10124,7 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
                 var nb = new Bitmap(Math.Max(8, (int)Math.Ceiling(tw) + pad * 2), Math.Max(8, (int)Math.Ceiling(hh) + pad * 2), PixelFormat.Format32bppArgb);
                 using (var ng = Graphics.FromImage(nb))
                 {
-                    ng.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+                    ng.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
                     using (var b2 = new SolidBrush(Color.White))
                     using (var sf2 = new StringFormat
                     {
@@ -10376,8 +10391,8 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
                     FormatFlags = StringFormatFlags.NoWrap
                 })
                 {
-                    gf.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
-                    goo.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+                    gf.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                    goo.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
                     var rr = new RectangleF(pad, pad, tw + 1, hh);
                     gf.DrawString(t, f, b2, rr, sf2);
                     if (ring > 0f)
