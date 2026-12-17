@@ -1880,7 +1880,21 @@ static class Style
     }
     public static float UnitFor(string lk)
     {
-        return Math.Max(0.5f, ScrBoundsFor(lk).Width / 1920f);
+        // 统一按高度比例缩放（16:9 = 1920×1080 基准）。原来用屏宽 / 1920，
+        // 在 21:9 / 32:9 超宽屏上会按宽度放大一倍多，字号、内边距和框宽全都对不上主字幕。
+        return Math.Max(0.5f, K(lk));
+    }
+    // 16:9 有效安全宽度：超宽屏上文本框的最大宽度仍按 1920×K 算，居中留在中间 16:9 区域，
+    // 不再按整块 32:9 屏宽铺满三块屏。
+    public static float DesignW(string lk)
+    {
+        try
+        {
+            var b = ScrBoundsFor(lk);
+            float w = 1920f * K(lk);
+            return AutoScale && b.Width > 0 ? Math.Min(b.Width, w) : b.Width;
+        }
+        catch { return ScrBoundsFor(lk).Width; }
     }
 
     // 游戏主窗口（auto 模式用）。取不到就退回 0，继续用上次那块屏。
@@ -2253,6 +2267,115 @@ class GuideForm : Form
     public static void HideGuide()
     {
         try { if (Cur != null && Cur.Visible) Cur.Hide(); } catch { }
+    }
+}
+
+// 自由布局模式的顶部提示条：布局模式只显示当前开关打开的框；
+// 以前没有常驻提示，用户容易把布局样例当成关不掉的字幕，这里给一个明显的大号退出条。
+class LayoutHintForm : Form
+{
+    public static LayoutHintForm Cur;
+    Label lab;
+    Button quit;
+    Font labFont, btnFont;
+    float fontK = -1f;
+    public LayoutHintForm()
+    {
+        AutoScaleMode = AutoScaleMode.None;
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+        BackColor = Color.FromArgb(24, 28, 34);
+        lab = new Label
+        {
+            ForeColor = Color.FromArgb(242, 247, 255),
+            TextAlign = ContentAlignment.MiddleLeft,
+            AutoSize = false
+        };
+        quit = new Button
+        {
+            Text = "退出布局",
+            FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(46, 120, 200), ForeColor = Color.White,
+            TabStop = false
+        };
+        quit.FlatAppearance.BorderSize = 0;
+        quit.Click += (s, e) => { try { Hud.ToggleLayout(); } catch { } };
+        Controls.Add(lab);
+        Controls.Add(quit);
+    }
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            var cp = base.CreateParams;
+            cp.ExStyle |= 0x80 | 0x08000000;    // TOOLWINDOW | NOACTIVATE
+            return cp;
+        }
+    }
+    void FitAndLayout()
+    {
+        float k = Math.Max(1f, Style.K("main"));
+        string hk = Style.HotName(Style.HotLayout, "Shift+F5");
+        string line1 = "自由布局中（只显示开关已打开的字幕）";
+        string line2 = "左键拖动 · 右键/滚轮缩放 · 双击复位 · " + hk + " 退出";
+        string text = line1 + "\n" + line2;
+        {
+            // 字体赋给控件后必须保持存活：之前用 using 在方法结束时把 Font 释放了，
+            // 两个控件重绘时 GDI+ 报错，WinForms 就画出白底红叉。
+            // 同一缩放比例下复用同一份字体，不在进出布局时 Dispose 旧字体（新旧字体可能共用 GDI 句柄）。
+            if (labFont == null || Math.Abs(fontK - k) > 0.001f)
+            {
+                var fLab = new Font("Microsoft YaHei UI", 19f * k, FontStyle.Bold, GraphicsUnit.Pixel);
+                var fBtn = new Font("Microsoft YaHei UI", 16f * k, FontStyle.Bold, GraphicsUnit.Pixel);
+                lab.Font = fLab;
+                quit.Font = fBtn;
+                labFont = fLab;
+                btnFont = fBtn;
+                fontK = k;
+            }
+            lab.Text = text;
+            // 不用带 Size 约束的重载：宽高传 int.MaxValue/10 时部分系统会量出异常值，
+            // 导致提示条算成整屏宽、文字和按钮反而被挤出屏幕。
+            Size ts1 = TextRenderer.MeasureText(line1, labFont);
+            Size ts2 = TextRenderer.MeasureText(line2, labFont);
+            int tsW = Math.Max(ts1.Width, ts2.Width);
+            int tsH = Math.Max(ts1.Height, ts2.Height);
+            Size bs = TextRenderer.MeasureText(quit.Text, btnFont);
+            int padX = (int)Math.Round(22 * k), gap = (int)Math.Round(20 * k);
+            int btnW = bs.Width + (int)Math.Round(30 * k);
+            int btnH = Math.Max((int)Math.Round(38 * k), bs.Height + (int)Math.Round(12 * k));
+            int barH = Math.Max((int)Math.Round(64 * k), Math.Max(tsH * 2 + (int)Math.Round(18 * k), btnH + (int)Math.Round(22 * k)));
+            int labelW = tsW + (int)Math.Round(12 * k);
+            var sc = Style.ScrBoundsFor("main");
+            int maxW = Math.Max(360, sc.Width - (int)Math.Round(32 * k));
+            int barW = Math.Min(maxW, padX + labelW + gap + btnW + padX);
+            int finalLabelW = Math.Max(40, barW - (padX + gap + btnW + padX));
+            Size = new Size(barW, barH);
+            lab.Bounds = new Rectangle(padX, 0, finalLabelW, barH);
+            lab.AutoEllipsis = false;
+            quit.Bounds = new Rectangle(barW - padX - btnW, (barH - btnH) / 2, btnW, btnH);
+            int x = sc.X + (sc.Width - Width) / 2;
+            x = Math.Max(sc.X + 8, Math.Min(x, sc.X + sc.Width - Width - 8));
+            Location = new Point(x, sc.Y + (int)Math.Round(14 * k));
+        }
+    }
+    public static void ShowHint()
+    {
+        try
+        {
+            if (Cur == null || Cur.IsDisposed) Cur = new LayoutHintForm();
+            Cur.FitAndLayout();
+            if (!Cur.Visible) Cur.Show();
+            Win32.SetWindowPos(Cur.Handle, Win32.HWND_TOPMOST, 0, 0, 0, 0,
+                Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE);
+        }
+        catch { }
+    }
+    public static void HideHint()
+    {
+        try { if (Cur != null && !Cur.IsDisposed && Cur.Visible) Cur.Hide(); } catch { }
     }
 }
 
@@ -2869,6 +2992,137 @@ class Hud : Form
         if (DemoFillTimer != null) { try { DemoFillTimer.Stop(); DemoFillTimer.Dispose(); } catch { } DemoFillTimer = null; }
     }
 
+    static void HideLayoutHud(Hud x)
+    {
+        if (x == null) return;
+        try { x.PreviewForce = false; } catch { }
+        try { if (x.PoliceMode == 1) { x.ClearDemoStatus(); x.ReleaseStatusAlive(); } } catch { }
+        try { x.ShowCaption("", "", 0); } catch { }
+        try { x.SetVisible(false); } catch { }
+    }
+
+    // 自由布局的样例框按当前开关刷新：关掉的那一路不再强行铺出来，
+    // 打开哪路就只显示哪路（全部开关都关掉时，布局模式里也不出现任何字幕框）。
+    public static void SyncLayoutFromStyle()
+    {
+        if (!LayoutEdit) return;
+        long until = Worker.NowUs() + 3600000000L;
+        bool prevFeed = LayoutFeeding;
+        LayoutFeeding = true;
+        try
+        {
+            bool cap = Style.CaptionsOn;
+            var main = Current;
+            if (main != null)
+            {
+                if (cap)
+                {
+                    main.PreviewForce = true;
+                    main.SetVisible(true);
+                    main.ShowCaption("This is the main subtitle. Drag it anywhere you like.",
+                                     "这是主字幕样例，拖到任意位置都行。", until, "电台");
+                }
+                else HideLayoutHud(main);
+            }
+
+            bool npcOn = cap && Style.MultiLane;
+            if (npcOn)
+            {
+                var n0 = Lane("npc") ?? EnsureLane("npc", Style.SubSize, Style.NpcPos);
+                var n1 = EnsureLane("npc2", Style.SubSize, Style.NpcPos);
+                if (n0 != null)
+                {
+                    n0.PreviewForce = true; n0.SetVisible(true);
+                    n0.ShowCaption("Man, this city gets weirder every day. Did you see that guy?",
+                                   "老兄，这城一天比一天邪门，你看见那家伙没有？", until, "路人");
+                }
+                if (n1 != null)
+                {
+                    n1.PreviewForce = true; n1.SetVisible(true);
+                    n1.ShowCaption("Sorry, my mistake. Carry on.",
+                                   "抱歉，我认错人了，你们继续。", until, "路人");
+                }
+            }
+            else
+            {
+                foreach (var kk in new string[] { "npc", "npc2" })
+                {
+                    var nl = Lane(kk);
+                    if (nl != null) HideLayoutHud(nl);
+                }
+            }
+
+            bool pol = cap && Style.PoliceOn;
+            var ph = PoliceHud;
+            bool phOn = pol && (Style.PoliceStatusOn || (!Style.PoliceCapSplit && Style.PoliceCapOn));
+            if (ph != null)
+            {
+                if (phOn)
+                {
+                    ph.PreviewForce = true;
+                    ph.SetVisible(true);
+                    if (Style.PoliceStatusOn)
+                    {
+                        if (!ph.HasRealStatus) { try { ph.EnterDemoStatus(); } catch { } }
+                        else { try { ph.KeepStatusAlive(); } catch { } }
+                    }
+                    else { try { ph.ClearDemoStatus(); } catch { } }
+                    if (Style.PoliceCapOn && !Style.PoliceCapSplit)
+                        ph.ShowCaption(PreviewPolEn, PreviewPolZh, until, "调度中心");
+                    else
+                        ph.ShowCaption("", "", 0);
+                }
+                else HideLayoutHud(ph);
+            }
+
+            bool capLaneOn = pol && Style.PoliceCapOn && Style.PoliceCapSplit;
+            var capLane = Lane("cap");
+            if (capLaneOn)
+            {
+                if (capLane == null) capLane = EnsureLane("cap", Style.SubSize, Style.SubPos);
+                if (capLane != null)
+                {
+                    capLane.PreviewForce = true;
+                    capLane.SetVisible(true);
+                    capLane.ShowCaption(PreviewPolEn, PreviewPolZh, until, "调度中心");
+                }
+            }
+            else if (capLane != null) HideLayoutHud(capLane);
+
+            bool exOn = pol && Style.PoliceExtra;
+            if (exOn)
+            {
+                for (int slot = 0; slot <= 2; slot++)
+                {
+                    Hud ex = slot == 0
+                        ? (PoliceExtraHud ?? (ExtraLanes.Count > 0 ? ExtraLanes[0] : null))
+                        : (slot < ExtraLanes.Count && ExtraLanes[slot] != null ? ExtraLanes[slot] : EnsureExtraLane(slot, Style.SubSize, Style.SubPos));
+                    if (ex == null) continue;
+                    ex.PreviewForce = true;
+                    ex.SetVisible(true);
+                    string zh = PreviewPolZh + (slot > 0 ? "（第 " + (slot + 1) + " 条）" : "");
+                    ex.ShowCaption(PreviewPolEn, zh, until, "调度中心");
+                }
+            }
+            else
+            {
+                if (PoliceExtraHud != null) HideLayoutHud(PoliceExtraHud);
+                foreach (var ex in ExtraLanes) if (ex != null) HideLayoutHud(ex);
+            }
+
+            foreach (var x in AllHuds())
+            {
+                if (x == null) continue;
+                try { x.SetClickThrough(!LayoutEdit); } catch { }
+                try { x.Render(); } catch { }
+            }
+            // 歌词面板也按自己的开关走
+            if (MusicPreviewOn != Style.MusicOn) { try { PreviewMusic(Style.MusicOn); } catch { } }
+            if (phOn && Style.PoliceStatusOn && ph != null && ph.DemoStatusOn) StartDemoFill(); else StopDemoFill();
+        }
+        finally { LayoutFeeding = prevFeed; }
+    }
+
     public static void ToggleLayout()
     {
         LayoutEdit = !LayoutEdit;
@@ -2881,86 +3135,11 @@ class Hud : Form
         UndoStack.Clear();
         if (LayoutEdit)
         {
-            // 自由布局就是「能随便摆位置的多路字幕演示」：主条、路人（两条）、警用卡片、
-            // 警用副条、歌词面板全都贴一句样例放出来，每条给不一样的话和说话人，
-            // 才分得清哪个框是哪一路。
-            LayoutFeeding = true;       // 下面这一串 ShowCaption 是布局自己在喂样例，别拦
+            // 自由布局：只给当前开关打开的字幕条铺样例（关着的路不强行显示），
+            // 具体样例由 SyncLayoutFromStyle 统一喂，开关变化时也会走同一套同步。
+            LayoutFeeding = false;
             PreviewOwnerVisible = true;
-            PreviewAdjust(true, true);
-            EnsureLane("npc", Style.SubSize, Style.NpcPos);
-            // 警用那条「车队车道」已经停用了（警电台北上现在走警情卡片 + 额外普通字幕条，
-            // 已经整个删掉了），这里不再建它，免得布局里多出一条实际用不到的框
-            if (Style.MultiLane) EnsureLane("npc2", Style.SubSize, Style.NpcPos);
-            long until = Worker.NowUs() + 3600000000L;
-            // 主条也换成「这是主字幕」的样例：原来那句写的是「拖滑块」，布局里其实是拖框，文案对不上
-            var main = Current;
-            if (main != null)
-            {
-                main.PreviewForce = true;
-                main.ShowCaption("This is the main subtitle. Drag it anywhere you like.",
-                                 "这是主字幕样例，拖到任意位置都行。", until, "电台");
-            }
-            var n = Lane("npc");
-            if (n != null)
-            {
-                n.PreviewForce = true; n.SetVisible(true);
-                n.ShowCaption("Man, this city gets weirder every day. Did you see that guy?",
-                              "老兄，这城一天比一天邪门，你看见那家伙没有？", until, "路人");
-            }
-            var n2 = Lane("npc2");
-            if (n2 != null)
-            {
-                n2.PreviewForce = true; n2.SetVisible(true);
-                n2.ShowCaption("Sorry, my mistake. Carry on.",
-                               "抱歉，我认错人了，你们继续。", until, "路人");
-            }
-            try { PreviewMusic(true); } catch { }
-
-            // 警用副条最多三条（叠放模式）：布局里把第 2、3 条也建出来各喂一句，
-            // 否则屏上永远只有 PoliceExtraHud 那一条，看不出叠放时的间距和顺序
-            for (int slot = 1; slot <= 2; slot++)
-            {
-                try
-                {
-                    var ex = (slot < ExtraLanes.Count && ExtraLanes[slot] != null)
-                        ? ExtraLanes[slot] : EnsureExtraLane(slot, Style.SubSize, Style.SubPos);
-                    if (ex != null)
-                    {
-                        ex.PreviewForce = true;
-                        ex.SetVisible(true);
-                        ex.ShowCaption(PreviewPolEn, PreviewPolZh + "（第 " + (slot + 1) + " 条）", until, "调度中心");
-                    }
-                }
-                catch { }
-            }
-
-            // 「与卡片分离」那条在布局里也得有框可拖：没建过就先建出来（它平时是跟着警情渲染才出现的）
-            if (Style.PoliceCapSplit && PoliceCapHud == null)
-            {
-                try { PoliceCapHud = EnsureLane("cap", Style.SubSize, Style.SubPos); } catch { }
-            }
-            // 布局模式不看开关：所有字幕条一律拉出来，关掉的那几路也临时给一条样例。
-            // 不然关着的框根本不出现，既拖不了，也看不出它到底多宽、和别条挤不挤。
-            foreach (var x in AllHuds())
-            {
-                try
-                {
-                    x.PreviewForce = true;
-                    x.SetVisible(true);
-                    if (x.PoliceMode == 1 && !x.HasRealStatus) { try { x.EnterDemoStatus(); } catch { } }
-                    if (((x.line1 ?? "") + (x.line2 ?? "")).Length == 0)
-                    {
-                        bool pol = x.PoliceMode != 0;
-                        string spk = pol ? "调度中心" : ((x.LaneKind == "npc" || x.LaneKind == "npc2") ? "路人" : "电台");
-                        x.ShowCaption(pol ? PreviewPolEn : PreviewEn, pol ? PreviewPolZh : PreviewZh, until, spk);
-                    }
-                }
-                catch { }
-            }
-
-            // 卡片从头长起：先只有头部，再按「位置 → 载具 → 嫌犯 → 外观 → 支援」一条条加满
-            StartDemoFill();
-            LayoutFeeding = false;      // 样例喂完了，之后真字幕不许再把它们顶掉
+            SyncLayoutFromStyle();
         }
         else
         {
@@ -2999,6 +3178,7 @@ class Hud : Form
         if (!LayoutEdit) ReassertTop(true);
         try { MusicHud.SetLayoutClickThrough(!LayoutEdit); if (MusicHud.Current != null) MusicHud.Current.Render(); } catch { }
         Log("layout " + (LayoutEdit ? "on 左键拖动 / 右键上下缩放 / 滚轮缩放 / 双击复位 / 拖到别的条上下松手即依附" : "off"));
+        try { if (LayoutEdit) LayoutHintForm.ShowHint(); else LayoutHintForm.HideHint(); } catch { }
         foreach (var x in AllHuds())
         {
             try
@@ -3470,32 +3650,39 @@ class Hud : Form
     static void PreviewPoliceFeed()
     {
         var ph = PoliceHud;
-        bool on = Style.PoliceOn;
+        bool on = Style.CaptionsOn && Style.PoliceOn;
         if (ph != null)
         {
-            ph.PreviewForce = true;
-            if (on && Style.PoliceStatusOn)
+            if (on && (Style.PoliceStatusOn || Style.PoliceCapOn))
             {
-                // 有真实快照就拿真卡预览：假卡的行数（支援芯片、有没有重大事件条）跟真卡不一样，
-                // 一关预览卡片就会「跳」到另一个高度，用户看到的就是预览和实际位置对不上。
-                if (!ph.DemoStatusOn && ph.HasRealStatus)
+                ph.PreviewForce = true;
+                if (Style.PoliceStatusOn)
                 {
-                    try { ph.KeepStatusAlive(); } catch { }
-                    Log("[预览] 警用卡片用真实快照（卡宽=" + ph.lastCardW + " 行=" + ph.lastCardRows + " chip=" + ph.lastCardChips + "）");
+                    // 有真实快照就拿真卡预览：假卡的行数（支援芯片、有没有重大事件条）跟真卡不一样，
+                    // 一关预览卡片就会「跳」到另一个高度，用户看到的就是预览和实际位置对不上。
+                    if (!ph.DemoStatusOn && ph.HasRealStatus)
+                    {
+                        try { ph.KeepStatusAlive(); } catch { }
+                        Log("[预览] 警用卡片用真实快照（卡宽=" + ph.lastCardW + " 行=" + ph.lastCardRows + " chip=" + ph.lastCardChips + "）");
+                    }
+                    else if (ph.DemoStatusOn) { try { ph.RefreshDemoStatus(); } catch { } Log("[预览] 警用卡片保持当前填充步数"); }
+                    else { try { ph.EnterDemoStatus(); } catch { } Log("[预览] 警用卡片用假样例卡（没有真实快照）"); }
                 }
-                else if (ph.DemoStatusOn) { try { ph.RefreshDemoStatus(); } catch { } Log("[预览] 警用卡片保持当前填充步数"); }
-                else { try { ph.EnterDemoStatus(); } catch { } Log("[预览] 警用卡片用假样例卡（没有真实快照）"); }
+                else { try { ph.ClearDemoStatus(); } catch { } }
+                try
+                {
+                    ph.SetVisible(true);
+                    if (Style.PoliceCapOn)
+                        ph.ShowCaption(PreviewPolEn, PreviewPolZh, Worker.NowUs() + 900000000L, "调度中心");
+                    else
+                        ph.ShowCaption("", "", 0);
+                }
+                catch { }
             }
-            else { try { ph.ClearDemoStatus(); } catch { } }
-            try
+            else
             {
-                ph.SetVisible(true);
-                if (on && Style.PoliceCapOn)
-                    ph.ShowCaption(PreviewPolEn, PreviewPolZh, Worker.NowUs() + 900000000L, "调度中心");
-                else
-                    ph.ShowCaption("", "", 0);
+                try { ph.PreviewForce = false; ph.ClearDemoStatus(); ph.ReleaseStatusAlive(); ph.ShowCaption("", "", 0); ph.SetVisible(false); } catch { }
             }
-            catch { }
         }
         var xe = PoliceExtraHud;
         if (xe != null)
@@ -3507,7 +3694,7 @@ class Hud : Form
             }
             else
             {
-                try { xe.PreviewForce = false; xe.ShowCaption("", "", 0); } catch { }
+                try { xe.PreviewForce = false; xe.ShowCaption("", "", 0); xe.SetVisible(false); } catch { }
             }
         }
         if (!on || (!Style.PoliceStatusOn && !Style.PoliceCapOn && !Style.PoliceExtra))
@@ -3916,7 +4103,7 @@ class Hud : Form
     // 警用普通条（含往上叠的那几条）跑一次刷新
     public static void TickExtras()
     {
-        bool want = Style.CaptionsOn && Style.PoliceOn && Style.PoliceExtra;
+        bool want = !UserHidden && Style.CaptionsOn && Style.PoliceOn && Style.PoliceExtra;
         for (int i = 0; i < ExtraLanes.Count; i++)
         {
             var l = ExtraLanes[i];
@@ -4828,6 +5015,27 @@ class Hud : Form
         SetVisible(v);
     }
 
+    // 警用副条是动态扩建的（最多 3 条），所有显隐同步都必须遍历 ExtraLanes，
+    // 不能只动 PoliceExtraHud 那一条，否则叠出来的第 2、3 条会一直留在屏幕上。
+    public static void SyncExtraLanesVisibility()
+    {
+        bool want = !UserHidden && Style.CaptionsOn && Style.PoliceOn && Style.PoliceExtra;
+        foreach (var x in ExtraLanes)
+        {
+            if (x == null) continue;
+            try { x.SetVisible(want || x.PreviewForce); } catch { }
+        }
+    }
+
+    public static void RefreshExtraLanesStyle()
+    {
+        foreach (var x in ExtraLanes)
+        {
+            if (x == null) continue;
+            try { x.ApplyStyle(); } catch { }
+        }
+    }
+
     // 真字幕来了就把这条自己点亮：不管之前是被演示、布局还是哪个开关留在 hidden 上，
     // 都不该让用户去手动开关一次才看得见。返回是否真的从隐藏切成了显示。
     bool ForceOnForCaption()
@@ -4961,7 +5169,7 @@ class Hud : Form
         // 分离模式下先把字同步给独立那条：卡片每次重画都顺手续一次，免得它的到期时间跟卡片对不上
         if (Style.PoliceCapSplit) { try { SyncCapLane(); } catch { } }
         var scr = Style.ScrBoundsFor(LaneKey);
-        float unit = scr.Width / 1920f;
+        float unit = Style.K(LaneKey);
         // 卡片下方那条字幕自己的缩放：改卡片大小不再连带改变它
         float pu = unit * (Math.Max(30, Math.Min(300, Style.PoliceCapScale)) / 100f);
         string primary = (line1 ?? "").Trim();
@@ -5563,7 +5771,7 @@ class Hud : Form
     void RenderCapLane()
     {
         var scr = Style.ScrBoundsFor(LaneKey);
-        float unit = scr.Width / 1920f;
+        float unit = Style.K(LaneKey);
         float pu = unit * (Math.Max(30, Math.Min(300, Style.PoliceCapScale)) / 100f);
         string primary = (line1 ?? "").Trim();
         string source = Style.HideEn ? "" : (line2 ?? "").Trim();
@@ -5757,7 +5965,8 @@ class Hud : Form
     void RenderExtraPolice()
     {
         var scr = Style.ScrBoundsFor(LaneKey);
-        float unit = scr.Width / 1920f;
+        float unit = Style.K(LaneKey);
+        float designW = Style.DesignW(LaneKey);
         string primary = (line1 ?? "").Trim();
         string source = Style.HideEn ? "" : (line2 ?? "").Trim();
         bool hasCap = visibleOn && (primary.Length > 0 || source.Length > 0);
@@ -5769,14 +5978,14 @@ class Hud : Form
             return;
         }
 
-        float k = Style.K(LaneKey);
+        float k = unit;
         int px = Math.Max(11, (int)Math.Round(Math.Max(11, Math.Min(48, Style.PoliceExtraSize)) * k));
         int pxSrc = Math.Max(9, (int)Math.Round(Style.EnPxFor(Style.EnPoliceExtra, px, 0.68f)));
         // 有英文行时上下留 10*unit；只显示中文时收紧到 4*unit，两行叠起来更贴
         float pad = (source.Length > 0 ? 10f : 4f) * unit, gapLine = 1 * unit;
         // 英文行最多占 82% 屏宽，超了就压字号（最低压到中文的 55%），压不下才跑马灯
         float pxSrcFit = Style.MusicEnScroll ? pxSrc
-            : EnFitPx(source, pxSrc, Math.Max(240f, scr.Width * 0.82f - pad * 2), Math.Min(pxSrc, Math.Max(11f, pxSrc * 0.55f)));
+            : EnFitPx(source, pxSrc, Math.Max(240f, designW * 0.82f - pad * 2), Math.Min(pxSrc, Math.Max(11f, pxSrc * 0.55f)));
         int wi, hi;
         float inner;
 
@@ -5794,12 +6003,11 @@ class Hud : Form
             float lineW = tagW + w1;
             float w2b = w2;   // 英文行自己居中，不再跟着冒号缩进
             float h1 = f1.GetHeight(gm), h2 = f2.GetHeight(gm);
-            float maxW = scr.Width * 0.82f;
-            // 宽度基线是屏宽 82%，文字在框里按「左对齐 / 居中 / 右对齐」摆。
-            // 但框不能窄到把字切了：这一句实际量出来多宽就按多宽（上限 96% 屏宽），
-            // 短句还是固定框、位置不动，只有长到 82% 放不下时才往两边撑开。
+            float maxW = designW * 0.82f;
+            // 宽度基线是 16:9 安全区宽度的 82%（超宽屏不再按整屏 5120 算，否则会横跨三块屏）。
+            // 文字在框里按「左对齐 / 居中 / 右对齐」摆；长到 82% 放不下时才最多撑到 96% 安全区。
             float need = Math.Max(lineW, w2) * 1.06f + pad * 2;
-            wi = (int)Math.Ceiling(Math.Min(scr.Width * 0.96f, Math.Max(maxW, need))) + 1;
+            wi = (int)Math.Ceiling(Math.Min(designW * 0.96f, Math.Max(maxW, need))) + 1;
             hi = (int)Math.Ceiling(h1 + (source.Length > 0 ? gapLine + h2 : 0f) + pad * 2) + 1;
             inner = Math.Max(20f, wi - 1 - pad * 2);
             tickerOverflow = Math.Max(0f, lineW - inner);
@@ -5921,7 +6129,8 @@ class Hud : Form
     void RenderLane()
     {
         var scr = Style.ScrBoundsFor(LaneKey);
-        float unit = scr.Width / 1920f;
+        float unit = Style.K(LaneKey);
+        float designW = Style.DesignW(LaneKey);
         string primary = (line1 ?? "").Trim();
         string source = Style.HideEn ? "" : (line2 ?? "").Trim();
         bool hasCap = visibleOn && (primary.Length > 0 || source.Length > 0);
@@ -5933,7 +6142,7 @@ class Hud : Form
             return;
         }
 
-        float k = Style.K(LaneKey);
+        float k = unit;
         int px = Math.Max(11, (int)Math.Round(Math.Max(8, Style.SubSize) * k));
         int pxSrc = Math.Max(9, (int)Math.Round(Style.EnPxFor(Style.EnLane, px, 0.68f)));
         // 有英文行时上下留 10*unit；只显示中文时收紧到 4*unit，两行叠起来更贴
@@ -5951,8 +6160,8 @@ class Hud : Form
             float w1p = primary.Length > 0 ? gmp.MeasureString(primary, f1p, PointF.Empty, tgp).Width : 0f;
             float lineWp = tagWp + w1p;
             float w2p = source.Length > 0 ? gmp.MeasureString(source, f2p, PointF.Empty, tgp).Width : 0f;
-            float maxWp = scr.Width * 0.82f;
-            // 条宽只按中文那行算（最多占 82% 屏宽）；英文比这个窗口宽就算过长，滚
+            float maxWp = designW * 0.82f;
+            // 条宽只按中文那行算（最多占 16:9 安全区宽度的 82%，超宽屏不按整块 32:9 铺开）；英文比这个窗口宽就算过长，滚
             float wiZh = (int)Math.Ceiling(Math.Min(maxWp, Math.Max(160 * unit, lineWp * 1.08f + pad * 2))) + 1;
             float innerZh = Math.Max(24f, wiZh - 1 - pad * 2);
             enTooLong = w2p > Math.Max(innerZh * 1.6f, innerZh + 2f);
@@ -7183,7 +7392,7 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
     Bitmap BuildMajorEvent(float unit)
     {
         var d = policeStatus;
-        if (!Style.PoliceOn || (!Style.PoliceStatusOn && !PreviewForce)) return null;   // 跟状态卡同一个开关；演示/布局里无视它
+        if (!Style.PoliceOn || (!Style.PoliceStatusOn && !(PreviewForce && !LayoutEdit))) return null;   // 跟状态卡同一个开关；仅多路演示临时无视，布局模式仍按开关显示
         if (d == null) return null;
         var ev = SubDict(d, "majorEvent");
         if (ev == null) return null;
@@ -11315,8 +11524,8 @@ class SettingsForm : Form
         policeCapBtn = new Button { Text = "调这条字幕…", Left = 396, Top = 76, Width = 118, Height = 26 };
         policeCapBtn.Click += (s2, e) => OpenPoliceCapAdjust();
         gp.Controls.Add(policeCapBtn);
-        // 额外加一条普通字幕条：警用电台的内容用普通条样式再显示一遍，和牌匾、状态卡共存
-        policeExtra = new CheckBox { Text = "额外加一条普通字幕条（中间那条纯文字）", Left = 18, Top = 102, Width = 360, Height = 26, Checked = Style.PoliceExtra };
+        // 警用副条专用开关：警用电台的内容用普通条样式再显示（可叠最多 3 条），和牌匾、状态卡共存
+        policeExtra = new CheckBox { Text = "警用副条（屏幕中间的纯文字条，最多叠 3 条）", Left = 18, Top = 102, Width = 372, Height = 26, Checked = Style.PoliceExtra };
         policeExtra.CheckedChanged += (s2, e) => { if (!loading) Apply(); };
         gp.Controls.Add(policeExtra);
         policeAdjBtn = new Button { Text = "调整字幕…", Left = 396, Top = 100, Width = 118, Height = 26 };
@@ -14938,10 +15147,14 @@ static class Program
             // 游戏不在时把 HUD 整块收起来（透明窗口不发光也不拦鼠标，但没必要留着）
             Action hideHud = () =>
             {
+                // 退出游戏时把布局/多路演示一起收掉：这两种模式会绕过开关把样例挂在屏上，
+                // 之前只收主条和第一条警用副条，叠出来的副条 2、3 会一直留在桌面。
+                try { if (Hud.LayoutEdit) Hud.ToggleLayout(); } catch { }
+                try { if (Hud.DemoActive) Hud.FirePreviewAll(); } catch { }
                 Hud.UserHidden = true;
-                try { if (h == null || !h.PreviewForce) h.SetVisible(false); } catch { }
-                try { if (ph == null || !ph.PreviewForce) ph.SetVisible(false); } catch { }
-                try { if (xph == null || !xph.PreviewForce) xph.SetVisible(false); } catch { }
+                try { Hud.ClearDemoAll(); } catch { }
+                try { h.SetVisible(false); } catch { }
+                try { ph.SetVisible(false); } catch { }
                 try { Hud.ApplyLanes(); } catch { }
                 // 歌词跟 HUD 一起收；歌没了 SetMusic(null) 自己也会收
                 try { if (mh != null) mh.PanelVisible = false; } catch { }
@@ -14951,7 +15164,7 @@ static class Program
                 Hud.UserHidden = false;
                 try { h.SetVisible(Style.CaptionsOn || h.PreviewForce); } catch { }
                 try { ph.SetVisible(Style.CaptionsOn && (Style.PoliceOn || ph.PreviewForce)); } catch { }
-                try { xph.SetVisible(Style.CaptionsOn && ((Style.PoliceOn && Style.PoliceExtra) || xph.PreviewForce)); } catch { }
+                try { Hud.SyncExtraLanesVisibility(); } catch { }
                 try { Hud.ApplyLanes(); } catch { }
                 try { if (mh != null) mh.PanelVisible = Style.MusicOn && mh.HasSong; } catch { }
             };
@@ -15047,9 +15260,11 @@ static class Program
             {
                 try
                 {
-                    if (h != null) { h.SetVisible(Style.CaptionsOn || h.PreviewForce); h.ApplyStyle(); }
-                    if (ph != null) { ph.SetVisible(Style.CaptionsOn && (Style.PoliceOn || ph.PreviewForce)); ph.ApplyStyle(); }
-                    if (xph != null) { xph.SetVisible(Style.CaptionsOn && ((Style.PoliceOn && Style.PoliceExtra) || xph.PreviewForce)); xph.ApplyStyle(); }
+                    if (Hud.LayoutEdit) { try { Hud.SyncLayoutFromStyle(); } catch { } }
+                    if (h != null) { h.SetVisible(!Hud.UserHidden && (Style.CaptionsOn || h.PreviewForce)); h.ApplyStyle(); }
+                    if (ph != null) { ph.SetVisible(!Hud.UserHidden && Style.CaptionsOn && (Style.PoliceOn || ph.PreviewForce)); ph.ApplyStyle(); }
+                    Hud.SyncExtraLanesVisibility();
+                    Hud.RefreshExtraLanesStyle();
                     // 多路显示中途打开：缺哪条车道就补哪条
                     if (Style.MultiLane)
                     {
@@ -15058,6 +15273,7 @@ static class Program
                     Hud.ApplyLanes();
                     if (mh != null) mh.ApplyStyle();
                     if (!Style.AutoGame) { try { showHud(); } catch { } }   // 切到常驻时把 HUD 放出来
+                    if (Hud.LayoutEdit) { try { Hud.RefreshExtraLanesStyle(); Hud.SyncLayoutFromStyle(); } catch { } }
                     SaveIni(iniPath, ini);
                 }
                 catch (Exception ex) { Say("设置应用失败: " + ex.Message); }
@@ -15077,9 +15293,10 @@ static class Program
                         Hud.Log("display changed -> reapply scale " + Style.K().ToString("F2"));
                         if (h != null) h.ApplyStyle();
                         if (ph != null) ph.ApplyStyle();
-                        if (xph != null) xph.ApplyStyle();
+                        Hud.RefreshExtraLanesStyle();
                         Hud.ApplyLanes();
                         if (mh != null) mh.ApplyStyle();
+                        if (Hud.LayoutEdit) { try { Hud.SyncLayoutFromStyle(); LayoutHintForm.ShowHint(); } catch { } }
                     }
                     catch { }
                 };
