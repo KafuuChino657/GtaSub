@@ -4918,6 +4918,9 @@ class Hud : Form
             if (old != null) { old.PreviewForce = false; try { old.ShowCaption("", "", 0); } catch { } }
             return;
         }
+        // 布局模式里卡片和独立字幕条各自喂样例：卡片为了自身不叠字会清空自己的字幕，
+        // 不能让它反过来把 lane_cap 上刚铺好的字幕样例清掉
+        if (LayoutEdit && PreviewForce) return;
         var cl = old;
         if (cl == null)
         {
@@ -13448,7 +13451,7 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
 static class Program
 {
     public const string Ver = "1.6.4";   // 版本号：发出去之后更新只换 exe，这里能看出对方跑的是哪版
-    public const int Rev = 1;            // 同版本小修修订号：Ver 不变也能靠它触发自动更新（0 = 首发）
+    public const int Rev = 2;            // 同版本小修修订号：Ver 不变也能靠它触发自动更新（0 = 首发）
     // 引擎 resources.json 的绝对路径：客户端要拿它旁边的 npc/speaker_keys.json
     public static string ResourcesFile = "";
 
