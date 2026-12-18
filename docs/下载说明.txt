@@ -26,9 +26,10 @@ GtaSub 下载说明（2026-12-18 更新）
 
 【必须先下的两个】
 
-  1. GtaSub_v1.6.4.zip              0.59 MB   主程序（GtaSub.exe + GtaSub.ini + 说明 + 源码）
-                                               SHA256 0e7846f4d6664b9273ddbced466d684efa
-                                                      4f1dd6ad1f030da4328105035f8214
+  1. GtaSub_v1.6.4.zip              0.63 MB   主程序（GtaSub.exe + GtaSub.ini + 说明 + 源码）
+                                               SHA256 688c5a1ce6be446bdc88ae093e6803fb
+                                                      7e7501a6c34adeeb441ce5599f2a8316
+                                               本包为 1.6.4 修订 1（补 F6 演示英文行）
   2. GtaSub_Engine_1.6.2.zip        96.0 MB   引擎（GameSub：runtime / app / libs / ui）
                                                内含死亡/被捕清卡（wasted/busted 音效触发）
                                                engine-build.txt = 「GtaSub 插件引擎 1.6.2 build 6」
@@ -60,7 +61,10 @@ GtaSub 下载说明（2026-12-18 更新）
   GameSub_库_路人.zip      78.1 MB   路人闲聊 / 电话通话      ← 本版未变
   GameSub_库_警察.zip       3.12 GB  警用频道（内存大头）      ← 本版未变
 
-  【本次只有音乐歌词库更新：43 首歌词/时间轴修正、16 首中文补全】
+  【本次更新：主程序 1.6.4 修订 1 + 音乐歌词库】
+  主程序修复 F6 多路演示警用副条缺英文行，与 F5 布局模式、真实播报保持一致；
+  自动更新已支持同版本修订号，之后 1.6.4 小修不再递增版本号。
+  音乐歌词库更新 43 首歌词/时间轴修正、16 首中文补全。
   引擎、电台、路人、警察库和 1.6.2 是同一份，不用重下；
   想用新歌词，只下 GameSub_库_音乐歌词.zip 覆盖 GameSub\music 即可。
 

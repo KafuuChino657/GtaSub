@@ -4,6 +4,12 @@
 !/README.md
 !/LICENSE
 !/GtaSub.cs
+!/GtaSubUpdate.cs
 !/GtaSub.ini.example
+!/uiexp/
+/uiexp/*
+!/uiexp/Theme2.cs
+!/uiexp/UiTabs.cs
+!/uiexp/UiScale.cs
 !/docs/
 !/tools/

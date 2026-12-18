@@ -15,6 +15,7 @@
 # 可选参数：
 #   -Exe        要打包的 exe，默认 ..\GtaSub.exe
 #   -Version    手动指定版本号，默认从 GtaSub.cs 的 Program.Ver 读
+#   -Rev        同版本小修修订号，默认从 GtaSub.cs 的 Program.Rev 读（0 = 首发，不写修订号）
 #   -Notes      更新说明（更新窗口里显示给用户看，建议 3~5 行短句）
 #   -NotesFile  从文本文件读更新说明
 #   -PageUrl    其他文件（引擎、字幕库等）的下载网址，写进清单的 page 字段，更新窗口里显示成可点链接；
@@ -29,6 +30,7 @@
 param(
     [string]$Exe = '',
     [string]$Version = '',
+    [int]$Rev = -1,
     [string]$Notes = '',
     [string]$NotesFile = '',
     [string]$PageUrl = 'https://github.com/k1447266100-alt/GtaSub/releases',
@@ -55,6 +57,14 @@ if (-not $Version) {
     }
 }
 if (-not $Version) { throw '没有版本号：请改源码里的 Program.Ver，或用 -Version 指定' }
+if ($Rev -lt 0) {
+    $Rev = 0
+    $src2 = Join-Path $root 'GtaSub.cs'
+    if (Test-Path -LiteralPath $src2) {
+        $mr = Select-String -LiteralPath $src2 -Pattern 'const int Rev\s*=\s*(\d+)' | Select-Object -First 1
+        if ($mr) { $Rev = [int]$mr.Matches[0].Groups[1].Value }
+    }
+}
 
 if ($NotesFile) { $Notes = [IO.File]::ReadAllText($NotesFile, [Text.Encoding]::UTF8) }
 if ($null -eq $Notes) { $Notes = '' }
@@ -121,12 +131,13 @@ if ($QuarkUrl) { $doc['quark'] = $QuarkUrl }
 if ($PanCode) { $doc['pan_code'] = $PanCode }
 if ($QuarkCode) { $doc['quark_code'] = $QuarkCode }
 if ($EngineVer) { $doc['engine'] = $EngineVer }
+    if ($Rev -gt 0) { $doc['rev'] = $Rev }
 $json = $doc | ConvertTo-Json -Depth 4
 $manifest = Join-Path $OutDir 'latest.json'
 [IO.File]::WriteAllText($manifest, $json, (New-Object Text.UTF8Encoding($false)))
 
 Write-Host ("已生成自动更新包：{0}" -f $OutDir)
-Write-Host ("  版本    : {0}" -f $Version)
+Write-Host ("  版本    : {0}{1}" -f $Version, $(if ($Rev -gt 0) { "（修订 $Rev）" } else { '' }))
 Write-Host ("  主程序  : {0}  ({1} 字节)" -f $name, $f.Length)
 Write-Host ("  sha256  : {0}" -f $sha)
 Write-Host ("  引擎    : {0}" -f $(if ($EngineVer) { $EngineVer } else { '（没找到 engine-build.txt，清单不写 engine）' }))

@@ -150,11 +150,12 @@ GtaSub\
 
 ## 从源码构建
 
-单文件 C#，只依赖 .NET Framework 自带的 WinForms / System.Web.Extensions，不需要装 SDK：
+主程序 + 几个辅助类（WinForms），只依赖 .NET Framework 自带的 WinForms / System.Web.Extensions，不需要装 SDK：
 
 ```
 csc.exe /nologo /unsafe /target:exe /optimize+ /out:GtaSub.exe ^
-  /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll GtaSub.cs
+  /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll ^
+  GtaSub.cs GtaSubUpdate.cs uiexp\Theme2.cs uiexp\UiTabs.cs uiexp\UiScale.cs
 ```
 
 `csc.exe` 在 `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\`。覆盖正在运行的 exe 前先退出 GtaSub，否则报 CS0016。

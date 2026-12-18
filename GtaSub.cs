@@ -13448,6 +13448,7 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
 static class Program
 {
     public const string Ver = "1.6.4";   // 版本号：发出去之后更新只换 exe，这里能看出对方跑的是哪版
+    public const int Rev = 1;            // 同版本小修修订号：Ver 不变也能靠它触发自动更新（0 = 首发）
     // 引擎 resources.json 的绝对路径：客户端要拿它旁边的 npc/speaker_keys.json
     public static string ResourcesFile = "";
 
@@ -13979,6 +13980,7 @@ static class Program
         }
         ini["hook_on"] = Style.HookWanted ? "on" : "off";
         ini["version"] = Program.Ver;   // 排查问题时先看这行，确认对方跑的是哪版
+        ini["rev"] = Program.Rev.ToString(CultureInfo.InvariantCulture);
         ini["police"] = Style.PoliceOn ? "on" : "off";
         ini["br_radio"] = Style.BrRadio ? "on" : "off";
         ini["br_npc"] = Style.BrNpc ? "on" : "off";
@@ -15132,7 +15134,7 @@ static class Program
                         scr2 = sb2.ToString();
                     }
                     catch { }
-                    Hud.Log("[环境] 版本=" + Program.Ver + " " + string.Format(CultureInfo.InvariantCulture,
+                    Hud.Log("[环境] 版本=" + Program.Ver + (Program.Rev > 0 ? " r" + Program.Rev : "") + " " + string.Format(CultureInfo.InvariantCulture,
                         "系统={0} 64位={1} 核数={2} 屏={3} exe={4}",
                         Environment.OSVersion.VersionString, Environment.Is64BitProcess ? 1 : 0,
                         Environment.ProcessorCount, scr2, Application.ExecutablePath));
@@ -15441,7 +15443,7 @@ static class Program
                         "All units, check in over the radio.",
                         "Suspect is out of the vehicle, fleeing on foot toward the beach."
                     };
-                    Action<string> pushP = (zh) => Hud.ShowExtra("", zh, until, "调度中心");
+                    Action<int> pushP = (i) => Hud.ShowExtra(i < pEn.Length ? pEn[i] : "", pZh[i], until, "调度中心");
                     Action<string, string> pushN = (zh, en) =>
                     {
                         var l = Hud.PickNpcLane(zh, en, Style.SubSize, Style.SubPos);
@@ -15453,7 +15455,7 @@ static class Program
                     int step = 0;
                     Action stepOnce = () =>
                     {
-                        if (step < pZh.Length) pushP(pZh[step]);
+                        if (step < pZh.Length) pushP(step);
                         if (step < pZh.Length && ph != null)
                         {
                             // 卡片下的字幕板跟引擎真实下发一样逐句换：中文 + 英文原句
