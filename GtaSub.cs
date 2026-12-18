@@ -334,6 +334,36 @@ class Loopback : IDisposable
         }
     }
 
+    // 按端点名关键词打开指定输出端点（手柄扬声器这类「非默认」设备）。
+    // 只枚举活动输出端点，不会误匹配到麦克风输入。
+    public bool StartByKeyword(string kws, out string info)
+    {
+        info = null;
+        if (kws == null) kws = "";
+        var keys = new List<string>();
+        foreach (var raw in kws.Split(new char[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            string k = raw.Trim().ToLowerInvariant();
+            if (k.Length > 0) keys.Add(k);
+        }
+        if (keys.Count == 0) { info = "关键词为空"; return false; }
+        try
+        {
+            var list = ActiveDevices();
+            for (int i = 0; i < list.Count; i++)
+            {
+                string nm = (DeviceName(list[i]) ?? "").ToLowerInvariant();
+                bool hit = false;
+                for (int k = 0; k < keys.Count; k++) if (nm.IndexOf(keys[k], StringComparison.Ordinal) >= 0) { hit = true; break; }
+                if (!hit) continue;
+                return Open(list[i], out info);
+            }
+            info = "活动输出端点 " + list.Count + " 个，都不匹配 [" + kws + "]";
+            return false;
+        }
+        catch (Exception ex) { info = ex.Message; return false; }
+    }
+
     // 换端点但保留队列/时间轴：worker 靠 GAP 重新对齐，不用重启子进程
     public bool SwitchTo(IMMDevice dev, out string info)
     {
@@ -1058,7 +1088,7 @@ class Worker
     StreamReader stdout;
     long lastEndUs;
 
-    public event Action<string, string, long, string, string, List<ChanCap>, string> OnCaption;   // source, translation, validUntilUs, speaker, source_kind, channels, voice
+    public event Action<string, string, long, string, string, List<ChanCap>, string, string> OnCaption;   // source, translation, validUntilUs, speaker, source_kind, channels, voice, view
     public event Action<Dictionary<string, object>> OnMusic;       // music 快照（可能为 null）
     public event Action<Dictionary<string, object>> OnPolice;      // 警情 status 快照（可能为 null）
     public event Action<string> OnStatus;
@@ -1225,6 +1255,87 @@ class Worker
             OnStatus("worker 已退出" + (proc.HasExited ? "（code=" + proc.ExitCode + "）" : ""));
     }
 
+    // 双源：两路各压成单声道，交错成 2 声道送进同一个 worker（ch0=系统，ch1=手柄扬声器）。
+    // 一个识别进程、一条时间轴，内存不翻倍；引擎按声道视图分别识别，互不混音。
+    public void PumpDual(SampleQueue a, SampleQueue b)
+    {
+        const int CH = 2;
+        const int FRAMES = 2048;                 // 每块 128 ms
+        var fa = new float[FRAMES];
+        var fb = new float[FRAMES];
+        var mix = new float[FRAMES * CH];
+        var bytes = new byte[FRAMES * CH * 4];
+        long lastGapUs = 0;
+        long starveA = NowUs(), starveB = NowUs();
+        var runClock = System.Diagnostics.Stopwatch.StartNew();
+        a.Clear(); b.Clear();        // 引擎启动那几秒采到的已经没用
+        while (proc != null && !proc.HasExited)
+        {
+            long now = NowUs();
+            if (a.Count > 0) starveA = now;
+            if (b.Count > 0) starveB = now;
+
+            // 任一面积压过头就整体重置：两路共用时间轴，单独清一路会让声道错位
+            int backlogMs = Math.Max(a.Count, b.Count) * 1000 / RATE;
+            if (backlogMs > 900)
+            {
+                a.Clear(); b.Clear();
+                if (now - lastGapUs > 500000)
+                {
+                    try { SendFrame(TYPE_GAP, 1, now, new byte[0]); } catch { return; }
+                    lastGapUs = now;
+                    if (OnStatus != null && lastEndUs != 0 && runClock.ElapsedMilliseconds > 10000)
+                        OnStatus("积压 " + backlogMs.ToString() + " ms，已丢弃并重置时间轴");
+                }
+                lastEndUs = 0;
+                Thread.Sleep(5);
+                continue;
+            }
+            if (System.Threading.Interlocked.Exchange(ref a.DropFlag, 0) > 0
+                || System.Threading.Interlocked.Exchange(ref b.DropFlag, 0) > 0)
+            {
+                a.Clear(); b.Clear();
+                if (now - lastGapUs > 300000)
+                {
+                    try { SendFrame(TYPE_GAP, 1, now, new byte[0]); } catch { return; }
+                    lastGapUs = now;
+                }
+                lastEndUs = 0;
+                Thread.Sleep(5);
+                continue;
+            }
+
+            bool hasA = a.Count >= FRAMES, hasB = b.Count >= FRAMES;
+            if (!hasA && !hasB) { Thread.Sleep(5); continue; }
+            // 某一路 1.5 秒完全没数据（设备被拔/流断了）：补静音，别把另一路卡死。
+            // 手柄只是「没说话」时回环照样在送静音包，不会走到这里。
+            bool padA = !hasA && now - starveA >= 1500000;
+            bool padB = !hasB && now - starveB >= 1500000;
+            if (!hasA && !padA) { if (hasB) { Thread.Sleep(5); continue; } }
+            if (!hasB && !padB) { if (hasA) { Thread.Sleep(5); continue; } }
+            if (hasA) a.Take(fa, FRAMES); else for (int i = 0; i < FRAMES; i++) fa[i] = 0f;
+            if (hasB) b.Take(fb, FRAMES); else for (int i = 0; i < FRAMES; i++) fb[i] = 0f;
+
+            for (int i = 0; i < FRAMES; i++) { mix[i * 2] = fa[i]; mix[i * 2 + 1] = fb[i]; }
+            Buffer.BlockCopy(mix, 0, bytes, 0, bytes.Length);
+            long playout = lastEndUs;
+            if (playout == 0 || playout < now - 250000 || playout > now + 1500000) playout = now;
+            try
+            {
+                SendFrame(TYPE_AUDIO, 1, playout, bytes);
+                lastEndUs = playout + FRAMES * 1000000L / RATE;
+            }
+            catch (Exception ex)
+            {
+                if (Stopping) return;
+                if (OnStatus != null) OnStatus("管道写入失败: " + ex.Message);
+                return;
+            }
+        }
+        if (OnStatus != null)
+            OnStatus("worker 已退出" + (proc.HasExited ? "（code=" + proc.ExitCode + "）" : ""));
+    }
+
     void ReadLoop()
     {
         var ser = new JavaScriptSerializer();
@@ -1261,6 +1372,8 @@ class Worker
                     string src = Str(obj, "source"), tr = Str(obj, "translation");
                     string spk = Str(obj, "speaker");
                     string kind = Str(obj, "source_kind");
+                    // 双源时引擎会带回命中的声道视图：ch0 = 系统默认输出，ch1 = 手柄扬声器
+                    string view = Str(obj, "view");
                     if (kind == "police")
                     {
                         // 警用库里 96% 的 cue 把说话人都写成同一个 "Central/heli dispatch"，
@@ -1284,7 +1397,7 @@ class Worker
                         if (aid.StartsWith("npc-prediction:", StringComparison.Ordinal)) aid = aid.Substring(aid.LastIndexOf(':') + 1);
                         if (aid.Length > 0) vk = Hud.LookupVoice(aid);
                     }
-                    if (OnCaption != null) OnCaption(src, tr, until, spk, kind, ParseChannels(obj), vk);
+                    if (OnCaption != null) OnCaption(src, tr, until, spk, kind, ParseChannels(obj), vk, view);
                 }
                 else if (e == "music")
                 {
@@ -1451,6 +1564,16 @@ static class Style
     // 60 Hz 高通：杜比会在低频灌能量，但库里的指纹是从原声提的，动低频有"指纹偏移"的风险，
     // 所以默认关。ini: voice_hp=on 可以打开做对比。
     public static bool VoiceHp = false;
+    // 手柄扬声器第二路：PS5 手柄(DualSense)插 USB 时会多出一个输出端点，游戏把警用电台
+    // 单独送到它上面，系统默认输出那一路根本听不到。打开后把这一路和主路各压成单声道，
+    // 交错成 2 声道送进同一个 worker（一个进程、一份内存），引擎按声道视图分别识别。
+    // 默认关：没手柄的人不该为此多付任何开销。ini: dualsense=on
+    public static bool DualSource = false;
+    // 端点名匹配关键词，逗号分隔，大小写不敏感。Windows 下通常叫
+    // 「扬声器 (DualSense Wireless Controller)」或「Wireless Controller」。
+    public static string DualMatch = "DualSense,Wireless Controller";
+    // 字幕/日志前加 [系统] / [手柄]，只在双源打开时有效。
+    public static bool DualTag = true;
     public static bool AutoGame = true;       // 跟随游戏自动启停
     // 认哪些进程算「游戏在跑」：进程名（支持 * 通配）或窗口标题关键词，逗号分隔，设置里可以改
     public static string GameProcess = "gta6,gtavi,gtav,larp,jaxe,cnf,foxhound,darner,vodka";
@@ -2866,6 +2989,8 @@ class Hud : Form
     public static bool LayoutEdit;
     static bool layoutPrevHidden;       // 进布局前 HUD 是不是收着的：退出时还原，别把「游戏不在」的状态弄丢
     static bool layoutPrevCaps;         // 进布局前字幕总开关的状态：布局里临时点亮，出去还原
+    static long layoutHealUs;           // 上次布局自愈巡检时刻
+    static long layoutDiagUs;           // 上次布局诊断落盘时刻
     public static bool DemoPrevHidden;  // 同上，多路演示（Shift+F6）用
     public static bool LayoutFeeding;   // 布局模式正在自己喂样例：这时放行，别的真实字幕一律吞掉
     public static Action LayoutSaved;      // 交给 Program 存 ini
@@ -5118,8 +5243,69 @@ class Hud : Form
         // 布局模式下即使设置面板开着也要继续顶：调位置就是在游戏里对着画面拖框，
         // 一旦被设置窗的「临时取消置顶」压到游戏下面，用户按多少遍 F5 都看不到框。
         if (UserHidden || (SettingsOpen && !LayoutEdit)) return;
-        // 布局提示条是唯一的「退出布局」按钮，被游戏抢到下面/误关掉就再也退不出来，顺手补一下
-        if (LayoutEdit) { try { LayoutHintForm.EnsureShown(); } catch { } }
+        if (LayoutEdit)
+        {
+            // 布局提示条是唯一的「退出布局」按钮，被游戏抢到下面/误关掉就再也退不出来，顺手补一下
+            try { LayoutHintForm.EnsureShown(); } catch { }
+            long nowL = Worker.NowUs();
+            // 自愈：布局里「框该有、样例没了」的几种来路都给兜住——
+            // 设置面板折叠位置微调会 PreviewAdjust(false,false) 把主条 PreviewForce 清掉、
+            // 演示收尾会 ClearDemoAll、开关回调也会重铺。任何一条把样例清掉而 LayoutEdit 还开着，
+            // 屏上就是「空框」或者「按了 F5 跟没按一样」。这里每 900ms 查一次，丢了整块重铺。
+            if (nowL - layoutHealUs > 900000L)
+            {
+                layoutHealUs = nowL;
+                bool lost = false;
+                if (Current != null && Style.CaptionsOn && !Current.PreviewForce) lost = true;
+                if (!lost && Style.MultiLane)
+                {
+                    foreach (var q in AllHuds())
+                    {
+                        if (q == null || !LaneWanted(q.LaneKind)) continue;
+                        if (!q.PreviewForce) { lost = true; break; }
+                    }
+                }
+                if (lost)
+                {
+                    Log("[布局] 样例被清掉了，重铺一次");
+                    try { SyncLayoutFromStyle(); } catch { }
+                }
+            }
+            // 诊断：布局里每 5 秒把每条的真实状态落盘。以后再有人说「按 F5 不出框」，
+            // 直接看这一段就知道是没铺、被压在下面、还是框跑屏幕外了。
+            if (nowL - layoutDiagUs > 5000000L)
+            {
+                layoutDiagUs = nowL;
+                try
+                {
+                    var sc = SystemInformation.VirtualScreen;
+                    Log("[布局诊断] 虚拟屏=" + sc.X + "," + sc.Y + " " + sc.Width + "x" + sc.Height
+                        + " settings=" + (SettingsOpen ? 1 : 0) + " uh=" + (UserHidden ? 1 : 0));
+                    foreach (var q in AllHuds())
+                    {
+                        if (q == null) continue;
+                        Log("[布局诊断] lane=" + q.LaneKey + " rect=" + q.AppliedRect
+                            + " shown=" + (q.IsShownNow ? 1 : 0) + " pf=" + (q.PreviewForce ? 1 : 0)
+                            + " top=" + (q.TopMost ? 1 : 0) + " ink=" + (q.HasInk ? 1 : 0));
+                        // 框整块跑到屏幕外（换了分辨率 / 抄了别人的 ini / 双屏拔掉），
+                        // 屏上表现就是「按 F5 一点反应都没有」，其实框在可见区外画着。拽回来。
+                        if (q.IsShownNow && q.Width > 8 && q.Height > 8)
+                        {
+                            int lx = q.Left, ty = q.Top, ww = q.Width, hh = q.Height;
+                            if (lx + ww <= sc.X || lx >= sc.Right || ty + hh <= sc.Y || ty >= sc.Bottom)
+                            {
+                                int nx2 = sc.X + Math.Max(0, (sc.Width - ww) / 2);
+                                int ny2 = sc.Y + Math.Max(0, (sc.Height - hh) * 3 / 4);
+                                Style.SetFree(q.LaneKey, nx2 + ww / 2, ny2 + hh / 2);
+                                try { q.ApplyStyle(); q.Render(); } catch { }
+                                Log("[布局] lane=" + q.LaneKey + " 框在屏幕外 " + lx + "," + ty + " 拽回 " + nx2 + "," + ny2);
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
         var list = new List<Hud>();
         if (PoliceHud != null) list.Add(PoliceHud);
         if (PoliceExtraHud != null) list.Add(PoliceExtraHud);
@@ -13496,7 +13682,7 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
 static class Program
 {
     public const string Ver = "1.6.4";   // 版本号：发出去之后更新只换 exe，这里能看出对方跑的是哪版
-    public const int Rev = 3;            // 同版本小修修订号：Ver 不变也能靠它触发自动更新（0 = 首发）
+    public const int Rev = 4;            // 同版本小修修订号：Ver 不变也能靠它触发自动更新（0 = 首发）
     // 引擎 resources.json 的绝对路径：客户端要拿它旁边的 npc/speaker_keys.json
     public static string ResourcesFile = "";
 
@@ -14032,6 +14218,9 @@ static class Program
         ini["police"] = Style.PoliceOn ? "on" : "off";
         ini["br_radio"] = Style.BrRadio ? "on" : "off";
         ini["br_npc"] = Style.BrNpc ? "on" : "off";
+        ini["dualsense"] = Style.DualSource ? "on" : "off";
+        ini["dualsense_match"] = Style.DualMatch;
+        ini["source_tag"] = Style.DualTag ? "on" : "off";
         ini["police_size"] = Style.PoliceSize.ToString(CultureInfo.InvariantCulture);
         ini["police_side"] = Style.PolicePos;
         ini["police_card_w"] = Style.PoliceCardW.ToString(CultureInfo.InvariantCulture);
@@ -14457,6 +14646,10 @@ static class Program
         Style.Downmix = true;   // 智能下混固定开启（选项已删）
         Style.StereoFold = Get(ini, "stereo_fold", "on") != "off";   // 2 ch 杜比折叠，默认开，可 A/B 关掉
         Style.VoiceHp = Get(ini, "voice_hp", "off") == "on";          // 60 Hz 高通，默认关
+        Style.DualSource = Get(ini, "dualsense", "off") == "on";      // 手柄扬声器第二路，默认关
+        Style.DualMatch = Get(ini, "dualsense_match", "DualSense,Wireless Controller");
+        if (Style.DualMatch.Trim().Length == 0) Style.DualMatch = "DualSense,Wireless Controller";
+        Style.DualTag = Get(ini, "source_tag", "on") != "off";
         try { Style.PoliceSize = int.Parse(Get(ini, "police_size", "16"), CultureInfo.InvariantCulture); } catch { Style.PoliceSize = 16; }
         Style.PolicePos = Get(ini, "police_side", "left");
         if (Style.PolicePos != "left" && Style.PolicePos != "right" && Style.PolicePos != "center") Style.PolicePos = "left";
@@ -14744,6 +14937,7 @@ static class Program
         }
 
         Loopback loop = null;
+        Loopback loop2 = null;   // 手柄扬声器第二路（双源时才开）
         Worker worker = null;
         Hud h = null;
         Hud ph = null;
@@ -14773,21 +14967,57 @@ static class Program
             }
             catch { }
 
+            // 手柄扬声器第二路：只枚举活动输出端点，按名字匹配（默认关键词 DualSense /
+            // Wireless Controller）。找不到就退回单路，和以前一模一样，不多花任何东西。
+            if (Style.DualSource)
+            {
+                var lp2 = new Loopback();
+                string info2;
+                if (lp2.StartByKeyword(Style.DualMatch, out info2))
+                {
+                    loop2 = lp2;
+                    Say("  手柄路 : WASAPI 回环 " + info2);
+                    Say("  手柄路 : " + lp2.DevName + "（与主路各压单声道后交错成 2 声道，同一个 worker）");
+                }
+                else
+                {
+                    try { lp2.Dispose(); } catch { }
+                    Say("  手柄路 : 未找到 [" + Style.DualMatch + "]（" + info2 + "），按单路运行");
+                }
+            }
+
             var w = new Worker(python, app, db, cfg, captions, offsetMs, iniPath, useRes ? engineRes[0] : "");
-            w.AudioChannels = lp.Channels;
-            w.AudioMask = lp.ChannelMask;
+            if (loop2 != null)
+            {
+                // ch0 = 系统默认输出，ch1 = 手柄扬声器；两路都是 16k 单声道，由 worker 按声道视图识别
+                w.AudioChannels = 2;
+                w.AudioMask = 3;
+            }
+            else
+            {
+                w.AudioChannels = lp.Channels;
+                w.AudioMask = lp.ChannelMask;
+            }
             w.OnStatus += s => Say("[引擎] " + s);
-            w.OnCaption += (src, tr, until, spk, kind, chans, voice) =>
+            w.OnCaption += (src, tr, until, spk, kind, chans, voice, view) =>
             {
                 string zh = tr ?? "", en = src ?? "";
                 string show = captions == "zh" ? (zh.Length > 0 ? zh : en)
                             : captions == "source" ? en
                             : (zh.Length > 0 && en.Length > 0 ? zh + "\n          " + en : (zh.Length > 0 ? zh : en));
                 if (show.Trim().Length == 0) return;
-                Say(string.Format("[{0:HH:mm:ss.fff}]{1}{2} {3}",
+                // 双源时标来源：ch1 是手柄扬声器那一路，ch0 是系统默认输出
+                string tag = "";
+                if (loop2 != null && Style.DualTag)
+                {
+                    if (view == "ch1") tag = "[手柄] ";
+                    else if (view == "ch0") tag = "[系统] ";
+                }
+                Say(string.Format("[{0:HH:mm:ss.fff}]{1}{2} {3}{4}",
                     DateTime.Now,
                     spk.Length > 0 ? " <" + spk + ">" : "",
                     kind.Length > 0 ? " {" + kind + "}" : "",
+                    tag,
                     show));
             };
 
@@ -14796,7 +15026,7 @@ static class Program
             var xpolRef = xph;
             if (hudRef != null)
             {
-                w.OnCaption += (src, tr, until, spk, kind, chans, voice) =>
+                w.OnCaption += (src, tr, until, spk, kind, chans, voice, view) =>
                 {
                     // 多路同时显示：引擎每一路都带着自己的 kind / 文本 / 到期时间，
                     // 这一支就按路分发——警用走牌匾，路人走独立车道，电台走主条，
@@ -14975,7 +15205,9 @@ static class Program
 
             if (!w.Start()) { Say("worker 启动失败"); lp.Dispose(); return; }
             loop = lp; worker = w;
-            var pump = new Thread(() => w.Pump(lp.Queue)) { IsBackground = true, Name = "pump" };
+            var pump = loop2 != null
+                ? new Thread(() => w.PumpDual(lp.Queue, loop2.Queue)) { IsBackground = true, Name = "pump" }
+                : new Thread(() => w.Pump(lp.Queue)) { IsBackground = true, Name = "pump" };
             pump.Start();
 
             if (Worker.DebugRaw)
@@ -15094,7 +15326,8 @@ static class Program
         {
             try { if (worker != null) worker.Stop(); } catch { }
             try { if (loop != null) loop.Dispose(); } catch { }
-            worker = null; loop = null;
+            try { if (loop2 != null) loop2.Dispose(); } catch { }
+            worker = null; loop = null; loop2 = null;
             Say("  采集已停止（等待游戏再次启动）");
         };
 
