@@ -423,7 +423,18 @@ class Loopback : IDisposable
             }
             Channels = outCh;
             Queue.Channels = outCh;
-            isFloat = fmt.wFormatTag == 3 || fmt.wFormatTag == 0xFFFE;
+            // 0xFFFE(WAVEFORMATEXTENSIBLE) 不等于浮点：格式看 SubFormat GUID 的 Data1（1=PCM，3=IEEE float）。
+            // PS5 手柄(DualSense)的 USB 声卡就是 4 声道 16bit PCM 的 0xFFFE，以前一律当 float 读，
+            // 采到的是乱码，结果只要声音从手柄出来就永远识别不了。
+            bool fmtFloat = fmt.wFormatTag == 3;
+            if (fmt.wFormatTag == 0xFFFE && fmt.cbSize >= 22)
+            {
+                int sub = Marshal.ReadInt32(pfmt, 24);
+                if (sub == 1) fmtFloat = false;
+                else if (sub == 3) fmtFloat = true;
+                else { info = "不支持的扩展格式 sub=" + sub + " bits=" + fmt.wBitsPerSample; return false; }
+            }
+            isFloat = fmtFloat;
             if (!isFloat && fmt.wBitsPerSample != 16)
             {
                 info = "不支持的采样格式 tag=" + fmt.wFormatTag + " bits=" + fmt.wBitsPerSample;
@@ -571,7 +582,7 @@ class Loopback : IDisposable
     {
         if (fmt.wFormatTag == 0xFFFE && fmt.cbSize >= 22)
         {
-            int m = Marshal.ReadInt32(pfmt, 18);
+            int m = Marshal.ReadInt32(pfmt, 20);   // dwChannelMask 在偏移 20（18 是 wValidBitsPerSample）
             if (m > 0 && (m & ~0x3FFFF) == 0 && CountBits(m) == ch) return m;
         }
         switch (ch)
@@ -2377,6 +2388,12 @@ class LayoutHintForm : Form
     {
         try { if (Cur != null && !Cur.IsDisposed && Cur.Visible) Cur.Hide(); } catch { }
     }
+    // 看门狗用：只在提示条真的不见了（被关掉 / 句柄丢了 / 被游戏顶没）时才叫回来，
+    // 平时不动 z-order，免得每 900ms 跟游戏抢一次 TopMost 抢出闪烁。
+    public static void EnsureShown()
+    {
+        try { if (Cur == null || Cur.IsDisposed || !Cur.Visible) ShowHint(); } catch { }
+    }
 }
 
 class Hud : Form
@@ -2744,6 +2761,9 @@ class Hud : Form
             m.Items.Add(Style.MenuLabel("显示 / 隐藏字幕", Style.HotCaption), null, (s2, e) => { var h = ToggleCaptions; if (h != null) h(); });
             m.Items.Add(Style.MenuLabel("歌词开关", Style.HotMusic), null, (s2, e) => { var h = ToggleMusic; if (h != null) h(); });
             m.Items.Add(Style.MenuLabel("英文行开关", Style.HotEnglish), null, (s2, e) => { var h = ToggleMusicEn; if (h != null) h(); });
+            // 逃生口：布局热键被游戏吞掉、或者字幕层被游戏窗口压在下面看不见框时，
+            // 托盘右键里也能把布局退掉，不至于框一直挂在那儿退不出来。
+            m.Items.Add("退出布局模式", null, (s2, e) => { try { if (LayoutEdit) ToggleLayout(); } catch { } });
             m.Items.Add(new ToolStripSeparator());
             TrayUpdateItem = new ToolStripMenuItem("检查更新…");
             TrayUpdateItem.Click += (s2, e) => { try { UpdUI.Show(null); } catch (Exception ex) { MessageBox.Show(ex.Message, "检查更新"); } };
@@ -2845,6 +2865,7 @@ class Hud : Form
     // 位置/缩放存进 ini（free_xxx / zoom_xxx），下次启动照样生效。
     public static bool LayoutEdit;
     static bool layoutPrevHidden;       // 进布局前 HUD 是不是收着的：退出时还原，别把「游戏不在」的状态弄丢
+    static bool layoutPrevCaps;         // 进布局前字幕总开关的状态：布局里临时点亮，出去还原
     public static bool DemoPrevHidden;  // 同上，多路演示（Shift+F6）用
     public static bool LayoutFeeding;   // 布局模式正在自己喂样例：这时放行，别的真实字幕一律吞掉
     public static Action LayoutSaved;      // 交给 Program 存 ini
@@ -3128,8 +3149,22 @@ class Hud : Form
         LayoutEdit = !LayoutEdit;
         // 布局要铺样例：游戏不在（整块 HUD 收着）时也先把 HUD 放出来，否则样例全被收起状态拦住，
         // 按 Shift+F5 看起来毫无反应。退出时还原成进来之前的样子。
-        if (LayoutEdit) { layoutPrevHidden = UserHidden; UserHidden = false; }
-        else { UserHidden = layoutPrevHidden; }
+        if (LayoutEdit)
+        {
+            layoutPrevHidden = UserHidden; UserHidden = false;
+            // 字幕总开关（Shift+F7）关着时，SyncLayoutFromStyle 一个框都不铺，用户视角就是
+            // 「按多少遍 F5 都不出来」。布局是明确的「我要调位置」动作，进来先临时点亮，
+            // 出去时再还原，别把用户的开关状态吃掉。
+            layoutPrevCaps = Style.CaptionsOn; Style.CaptionsOn = true;
+            // 设置面板开着时字幕层被 SetCaptionsOnTop(false) 降成非置顶，在无边框游戏里会整块
+            // 沉到游戏窗口下面——样例其实铺了，但屏幕上看不见。进布局必须把置顶要回来。
+            try { foreach (var x in AllHuds()) x.TopMost = true; } catch { }
+        }
+        else
+        {
+            UserHidden = layoutPrevHidden;
+            Style.CaptionsOn = layoutPrevCaps;
+        }
         // 进出布局顺带开关 Ctrl+Z：进来按下就开始记，出去立刻放开，不占别人的撤销键
         try { RegisterUndoKey(LayoutEdit); } catch { }
         UndoStack.Clear();
@@ -3175,7 +3210,13 @@ class Hud : Form
             }
             catch { }
         }
-        if (!LayoutEdit) ReassertTop(true);
+        if (!LayoutEdit)
+        {
+            // 布局期间为了能看见/拖动，把字幕层强行置顶了；设置面板还开着就还原，
+            // 否则设置窗会被字幕条压住。
+            if (SettingsOpen) { try { SetCaptionsOnTop(false); } catch { } }
+            ReassertTop(true);
+        }
         try { MusicHud.SetLayoutClickThrough(!LayoutEdit); if (MusicHud.Current != null) MusicHud.Current.Render(); } catch { }
         Log("layout " + (LayoutEdit ? "on 左键拖动 / 右键上下缩放 / 滚轮缩放 / 双击复位 / 拖到别的条上下松手即依附" : "off"));
         try { if (LayoutEdit) LayoutHintForm.ShowHint(); else LayoutHintForm.HideHint(); } catch { }
@@ -4729,7 +4770,7 @@ class Hud : Form
     public void ShowCaption(string source, string translation, long until, string speakerTag, string voiceId)
     {
         if (LayoutEdit && !LayoutFeeding && PreviewForce) return;  // 布局里的样例要一直挂着：真字幕一顶，样例没了、真句一两秒又过期，框就凭空消失
-        if (!DemoPush && DemoUntilUs > Worker.NowUs()) return;   // 演示期间吞掉真实字幕，避免演示内容被顶得一闪一闪
+        if (!DemoPush && DemoUntilUs > Worker.NowUs() && !(LayoutEdit && LayoutFeeding)) return;   // 演示期间吞掉真实字幕，避免演示内容被顶得一闪一闪；布局铺样例不算真字幕，得放行，否则「演示过之后再按 F5，布局里一条样例都没有」
         if (!DemoPush) ForceOnForCaption();   // 真字幕优先：被留在隐藏状态的这条自己点亮，不用人去开关
         LogV("[推入] " + LaneKey + " 「" + (translation ?? "") + "」/「" + (source ?? "") + "」 spk=" + (speakerTag ?? ""));
         string zh = translation ?? "";
@@ -5074,7 +5115,11 @@ class Hud : Form
             PoliceHud.SetVisible(true);
             if (log) Log("[警情] 看门狗：有数据却被留在隐藏，点亮");
         }
-        if (UserHidden || SettingsOpen) return;
+        // 布局模式下即使设置面板开着也要继续顶：调位置就是在游戏里对着画面拖框，
+        // 一旦被设置窗的「临时取消置顶」压到游戏下面，用户按多少遍 F5 都看不到框。
+        if (UserHidden || (SettingsOpen && !LayoutEdit)) return;
+        // 布局提示条是唯一的「退出布局」按钮，被游戏抢到下面/误关掉就再也退不出来，顺手补一下
+        if (LayoutEdit) { try { LayoutHintForm.EnsureShown(); } catch { } }
         var list = new List<Hud>();
         if (PoliceHud != null) list.Add(PoliceHud);
         if (PoliceExtraHud != null) list.Add(PoliceExtraHud);
@@ -13451,7 +13496,7 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
 static class Program
 {
     public const string Ver = "1.6.4";   // 版本号：发出去之后更新只换 exe，这里能看出对方跑的是哪版
-    public const int Rev = 2;            // 同版本小修修订号：Ver 不变也能靠它触发自动更新（0 = 首发）
+    public const int Rev = 3;            // 同版本小修修订号：Ver 不变也能靠它触发自动更新（0 = 首发）
     // 引擎 resources.json 的绝对路径：客户端要拿它旁边的 npc/speaker_keys.json
     public static string ResourcesFile = "";
 
