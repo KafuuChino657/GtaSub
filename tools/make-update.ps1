@@ -36,9 +36,9 @@ param(
     [string]$PageUrl = 'https://github.com/k1447266100-alt/GtaSub/releases',
     [string]$EngineVer = '',
     [string]$PanUrl = 'https://pan.baidu.com/s/1uiTvqkgPl-2NcUTy-6J3rA?pwd=9qgw',
-    [string]$QuarkUrl = 'https://pan.quark.cn/s/0ab25aa886d8',
+    [string]$QuarkUrl = 'https://pan.quark.cn/s/84172d334048',
     [string]$PanCode = '9qgw',
-    [string]$QuarkCode = 'S9VB',
+    [string]$QuarkCode = 'WKmx',
     [string]$OutDir = '',
     [string]$DeployDir = 'E:\QQBot\gallery\gtasub',
     [switch]$Deploy
