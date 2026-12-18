@@ -2938,6 +2938,7 @@ class Hud : Form
     }
     public static bool DemoPush;      // 演示自己正在下发（放行）
     public static bool StackLog;      // 叠字自测：把每次重排的结果打进日志（--stacktest 打开）
+    public static bool NoEngine;      // 自测用：不起引擎（--layfix），只验 HUD / 布局，不抢回环和端口
     public static long DemoUntilUs;   // 演示结束时刻，这之前真实字幕一律不覆盖屏幕
     public static bool DemoActive;    // 演示开关（按一次开，再按一次关）
     public static System.Windows.Forms.Timer DemoTimer;
@@ -3912,6 +3913,25 @@ class Hud : Form
         if ((want & 4) == 0 && PoliceExtraHud != null)
         { PoliceExtraHud.PreviewForce = false; try { PoliceExtraHud.ShowCaption("", "", 0); } catch { } }
         previewMask = want;
+        // 预览/调整期间字幕层必须压在游戏上面。设置窗一开就被 SetCaptionsOnTop(false) 降成非置顶，
+        // 无边框游戏窗口一盖，用户看到的就是「主字幕调整的时候不出现」，关掉设置才「突然出来」。
+        // 这里只把正在预览的那几条临时恢复置顶：预览窗本身就是点击穿透的，不会挡住设置面板的操作。
+        if (want != 0) PreviewRaiseTop();
+        else if (SettingsOpen) { try { SetCaptionsOnTop(false); } catch { } }
+    }
+
+    // 把正在喂样例的几条临时置顶（不碰没有样例的条：不在预览的别再跟设置窗抢屏幕顶部）
+    static void PreviewRaiseTop()
+    {
+        int n = 0;
+        foreach (var x in AllHuds())
+        {
+            if (x == null || !x.PreviewForce) continue;
+            try { x.TopMost = true; n++; } catch { }
+        }
+        var mh = MusicHud.Current;
+        if (mh != null && MusicPreviewOn) { try { mh.TopMost = true; n++; } catch { } }
+        if (n > 0) Log("[预览] 置顶拉回 " + n + " 条（设置窗开着，游戏那边会盖住非置顶的字幕层）");
     }
 
     // 只预览警用“多加的那一条”，不惊动牌匾；开关没勾也照样把它临时放出来，不然用户看不到自己在调什么
@@ -14476,6 +14496,11 @@ static class Program
             else if (a == "--mustest") { hud = true; musicTest = true; musFlashTest = true; }
             else if (a == "--layouttest") { hud = true; laneTest = true; layoutTest = true; }
             else if (a == "--layonly") { hud = true; layoutTest = true; }   // 只进布局截图，不带 laneTest（laneTest 会强制打开警用额外条）
+            // 自测「设置面板开着时进布局」这条：先把设置窗打开（字幕层会被取消置顶），再进布局，
+            // 日志里的 [布局诊断] 应该显示 top=1 且样例 ink=1。老版本这里是 top=0，框沉在游戏下面。
+            else if (a == "--layfix") { hud = true; openSettingsOnStart = true; layoutTest = true; Hud.NoEngine = true; }
+            // 自测「设置里展开位置微调（调主条）」这条：设置窗开着 + 喂样例，日志应出现 [预览] 置顶拉回
+            else if (a == "--posfix") { hud = true; openSettingsOnStart = true; posTest = "sub"; Hud.NoEngine = true; }
             else if (a == "--devtest") { hud = false; devTest = true; }
             else if (a.StartsWith("--rec="))
             {
@@ -14947,6 +14972,7 @@ static class Program
         // 采集 + 引擎按需启停：跟随游戏时游戏起来才启动，游戏关掉就停
         Action startEngine = () =>
         {
+            if (Hud.NoEngine) { Say("  [自测] 跳过引擎（只验 HUD / 布局）"); return; }
             if (worker != null) return;
             var lp = new Loopback();
             string info;

@@ -36,3 +36,10 @@ police_shift_y=-30
 auto_scale=on
 check_libs=on
 version=1.4
+# 手柄扬声器第二路（PS5 手柄插 USB 后多出来的输出端点）
+# 游戏把警用电台单独送到手柄喇叭时，系统默认输出那一路听不到，打开它才有字幕。
+# 两路各压单声道后交错成 2 声道，交给同一个 worker，内存不翻倍。
+dualsense=off
+dualsense_match=DualSense,Wireless Controller
+# 字幕日志前标 [系统] / [手柄]（只在上面的开关打开时有效）
+source_tag=on
