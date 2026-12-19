@@ -292,6 +292,7 @@ class Loopback : IDisposable
     bool voiceHp;                       // 60 Hz 高通：默认关（库指纹取自原声，动低频有偏离风险）
     IMMDevice devRef;                   // 当前端点引用：采集静音时自愈重开用
     string devId;                       // 端点 ID（跨线程重开要按 ID 重新取，不能复用 STA 的 COM 对象）
+    public string EndpointId { get { return devId ?? ""; } }
     Thread thread;
     volatile bool running;
     List<float> pending = new List<float>(65536);
@@ -336,7 +337,7 @@ class Loopback : IDisposable
 
     // 按端点名关键词打开指定输出端点（手柄扬声器这类「非默认」设备）。
     // 只枚举活动输出端点，不会误匹配到麦克风输入。
-    public bool StartByKeyword(string kws, out string info)
+    public bool StartByKeyword(string kws, out string info, string skipId = null)
     {
         info = null;
         if (kws == null) kws = "";
@@ -352,6 +353,13 @@ class Loopback : IDisposable
             var list = ActiveDevices();
             for (int i = 0; i < list.Count; i++)
             {
+                // 主路已经在采的端点不要再采一遍（默认输出本身就是手柄喇叭时，两路会完全重复）
+                if (!string.IsNullOrEmpty(skipId))
+                {
+                    string did = null;
+                    try { list[i].GetId(out did); } catch { did = null; }
+                    if (!string.IsNullOrEmpty(did) && did == skipId) continue;
+                }
                 string nm = (DeviceName(list[i]) ?? "").ToLowerInvariant();
                 bool hit = false;
                 for (int k = 0; k < keys.Count; k++) if (nm.IndexOf(keys[k], StringComparison.Ordinal) >= 0) { hit = true; break; }
@@ -1438,6 +1446,7 @@ class Worker
             c.Speaker = Str(cd, "speaker");
             c.SpeakerRole = Str(cd, "speaker_role");
             c.Voice = Str(cd, "voice");
+            c.View = Str(cd, "view");
             object uv;
             if (cd.TryGetValue("valid_until_us", out uv) && uv != null)
                 long.TryParse(Convert.ToString(uv, CultureInfo.InvariantCulture), out c.Until);
@@ -1455,7 +1464,7 @@ class Worker
 
     public class ChanCap
     {
-        public string Channel = "", Kind = "", Source = "", Trans = "", Speaker = "", Voice = "", SpeakerRole = "";
+        public string Channel = "", Kind = "", Source = "", Trans = "", Speaker = "", Voice = "", SpeakerRole = "", View = "";
         public long Until;
     }
 
@@ -1567,12 +1576,13 @@ static class Style
     // 手柄扬声器第二路：PS5 手柄(DualSense)插 USB 时会多出一个输出端点，游戏把警用电台
     // 单独送到它上面，系统默认输出那一路根本听不到。打开后把这一路和主路各压成单声道，
     // 交错成 2 声道送进同一个 worker（一个进程、一份内存），引擎按声道视图分别识别。
-    // 默认关：没手柄的人不该为此多付任何开销。ini: dualsense=on
-    public static bool DualSource = false;
+    // DualMode: auto（默认，启动时枚举到匹配端点才开第二路，没手柄零开销）/ on（强制尝试）/
+    // off（永不采集第二路）。ini: dualsense_mode=auto|on|off（兼容老 dualsense=on）
+    public static string DualMode = "auto";
     // 端点名匹配关键词，逗号分隔，大小写不敏感。Windows 下通常叫
     // 「扬声器 (DualSense Wireless Controller)」或「Wireless Controller」。
     public static string DualMatch = "DualSense,Wireless Controller";
-    // 字幕/日志前加 [系统] / [手柄]，只在双源打开时有效。
+    // 日志前加 [系统] / [手柄]，只在双源打开时有效。
     public static bool DualTag = true;
     public static bool AutoGame = true;       // 跟随游戏自动启停
     // 认哪些进程算「游戏在跑」：进程名（支持 * 通配）或窗口标题关键词，逗号分隔，设置里可以改
@@ -3285,6 +3295,7 @@ class Hud : Form
             // 设置面板开着时字幕层被 SetCaptionsOnTop(false) 降成非置顶，在无边框游戏里会整块
             // 沉到游戏窗口下面——样例其实铺了，但屏幕上看不见。进布局必须把置顶要回来。
             try { foreach (var x in AllHuds()) x.TopMost = true; } catch { }
+            try { if (MusicHud.Current != null) { MusicHud.Current.TopMost = true; MusicHud.Current.ForceTop(); } } catch { }
         }
         else
         {
@@ -5324,6 +5335,15 @@ class Hud : Form
                     }
                 }
                 catch { }
+                // 歌词面板也要有一行：它不在 AllHuds 名单里，出问题以前完全看不到状态
+                try
+                {
+                    var mm2 = MusicHud.Current;
+                    if (mm2 != null)
+                        Log("[布局诊断] lane=music rect=" + mm2.AppliedRect + " shown=" + (mm2.PanelVisible ? 1 : 0)
+                            + " top=" + (mm2.TopMost ? 1 : 0) + " song=" + (mm2.HasSong ? 1 : 0));
+                }
+                catch { }
             }
         }
         var list = new List<Hud>();
@@ -5342,6 +5362,25 @@ class Hud : Form
             }
             catch { }
         }
+        // 歌词面板单独走一条：它不在 AllHuds 名单里，以前既没巡检也没设置窗降级，
+        // 被游戏周期性强占置顶后就一直沉在游戏下面，表现是「歌词一直不出现，
+        // 按 ESC 进一下设置关掉才出来」。这里和字幕一样每 900ms 救一次。
+        try
+        {
+            var mm = MusicHud.Current;
+            if (mm != null)
+            {
+                bool wantMusic = !UserHidden && Style.CaptionsOn && Style.MusicOn
+                    && (mm.HasSong || MusicPreviewOn || LayoutEdit);
+                if (wantMusic && !mm.PanelVisible)
+                {
+                    try { mm.PanelVisible = true; } catch { }
+                    if (log) Log("[歌词] 看门狗：该显示却停在隐藏，点亮");
+                }
+                if (wantMusic) mm.ForceTop();
+            }
+        }
+        catch { }
     }
 
     // 设置窗打开时把字幕层从「置顶」降下来：它是 TopMost 悬浮窗，设置窗再怎么顶也压不住它，
@@ -5358,6 +5397,13 @@ class Hud : Form
         {
             try { x.TopMost = on; if (on) x.RaiseTopMost(); } catch { }
         }
+        // 歌词面板也要跟着降/升：设置窗开着时它要是还压在最上面，设置面板就被歌词挡着
+        try
+        {
+            var m = MusicHud.Current;
+            if (m != null) { m.TopMost = on; if (on) m.ForceTop(); }
+        }
+        catch { }
     }
 
     // ---------- 警情独立字幕条 ----------
@@ -7155,6 +7201,15 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
         return outp;
     }
 
+    // 卡片收起＝这一轮警情结束：本地档案一起丢，别留在内存里挂着旧字段，
+    // 否则下一案的新快照来之前，预览/缓存还能读到上一案的残留数据。
+    void DropPoliceArchive()
+    {
+        policeStatus = null; policeSig = ""; statusSeenUs = 0;
+        lastPoliceChangeUs = 0; lastPlateTalkUs = 0;
+        seenAt.Clear(); leaveAt.Clear();
+        heatUs = 0; heatCardDone = false; standDownUs = 0; lastChipText = "";
+    }
     // 卡片为什么收起来了：只记一次，方便事后对账
     void NoteCardOff(string why, Dictionary<string, object> d)
     {
@@ -7206,7 +7261,13 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
                         || mob != null || threat != null || susp != null;
         long idleFrom = Math.Max(lastPoliceChangeUs, lastPlateTalkUs); bool talkNow = (PoliceHud != null && PoliceHud.PoliceTalkingNow()) || (PoliceExtraHud != null && PoliceExtraHud.PoliceTalkingNow()); if (talkNow) idleFrom = Worker.NowUs();
         long quietUs = hasFacts ? 90000000L : 25000000L;
-        if (idleFrom != 0 && Worker.NowUs() - idleFrom > quietUs) { NoteCardOff(hasFacts ? "静默90秒" : "空卡静默25秒", d); return null; }
+        if (idleFrom != 0 && Worker.NowUs() - idleFrom > quietUs)
+        {
+            NoteCardOff(hasFacts ? "静默90秒" : "空卡静默25秒", d);
+            // 卡片收起＝这一轮警情结束：本地档案一起丢，别留在内存里挂着旧字段
+            DropPoliceArchive();
+            return null;
+        }
 
         string head = "";
         string ws = SV(wantedStyle, "state").ToLowerInvariant();
@@ -7286,7 +7347,12 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
         if (ss == "standdown")
         {
             if (standDownUs == 0) standDownUs = Worker.NowUs();
-            if (Worker.NowUs() - standDownUs > 8000000) { NoteCardOff("撤退指令已显示8秒", d); return null; }
+            if (Worker.NowUs() - standDownUs > 8000000)
+            {
+                NoteCardOff("撤退指令已显示8秒", d);
+                DropPoliceArchive();
+                return null;
+            }
         }
         else standDownUs = 0;
 
@@ -9323,6 +9389,20 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
         catch { }
     }
 
+    // 巡检专用：不走 SettingsOpen 提前返回，直接把这条顶回最上层。
+    // 之前歌词面板既不在置顶巡检名单、也不在设置窗降级名单里，游戏周期性抢置顶后
+    // 它就一直沉在游戏窗口下面，表现是「歌词一直不出现，进一下设置关掉才出来」。
+    public void ForceTop()
+    {
+        try
+        {
+            if (!TopMost) TopMost = true;
+            Win32.SetWindowPos(Handle, Win32.HWND_TOPMOST, 0, 0, 0, 0,
+                Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE);
+        }
+        catch { }
+    }
+
     // 英文行（原句）字号：全局英文字号 >0 就用它，否则按中文的 65%（老观感）
     float EnPx(float zhSize)
     {
@@ -11110,6 +11190,7 @@ class SettingsForm : Form
     CheckBox subSideL, subSideR, subSideC, npcSideL2, npcSideR2, npcSideC2;
     CheckBox musOn, musEn, musEnScroll, musFixBox, musOwn, autoGame, capOn, exitWithGame, runStartup, policeOn, checkLibs, verboseLog;
     CheckBox hideEnCb;
+    CheckBox dualAuto, dualOn, dualOff;            // 手柄喇叭第二路：自动 / 强制开 / 关
     RadioButton stepR025, stepR05, stepR10;
     RadioButton npcGainA, npcGainB, npcGainC;   // 路人识别强度：宽松 / 标准 / 严格
     TextBox focusKeyBox;                         // 方位聚焦键（步行）
@@ -12155,6 +12236,14 @@ class SettingsForm : Form
         verboseLog = new CheckBox { Text = "诊断模式（详细日志，退出游戏后可一键导出）", Left = 18, Top = 774, Width = 552, Height = 26, Checked = Style.VerboseLog };
         verboseLog.CheckedChanged += (s2, e) => { if (!loading) Apply(); };
         Controls.Add(verboseLog);
+        // 手柄喇叭第二路三态：由 UiTabs 搬到「系统」页排成一行按钮；老式布局下竖排。
+        dualAuto = new CheckBox { Text = "自动", Name = "dualModeAuto", Left = 18, Top = 824, Width = 72, Height = 26, Checked = Style.DualMode == "auto" };
+        dualOn = new CheckBox { Text = "强制开", Name = "dualModeOn", Left = 96, Top = 824, Width = 72, Height = 26, Checked = Style.DualMode == "on" };
+        dualOff = new CheckBox { Text = "关", Name = "dualModeOff", Left = 174, Top = 824, Width = 56, Height = 26, Checked = Style.DualMode == "off" };
+        Controls.Add(dualAuto); Controls.Add(dualOn); Controls.Add(dualOff);
+        dualAuto.Click += (s2, e) => SetDualMode("auto");
+        dualOn.Click += (s2, e) => SetDualMode("on");
+        dualOff.Click += (s2, e) => SetDualMode("off");
         tipStartup = new ToolTip { AutoPopDelay = 12000, InitialDelay = 300, ReshowDelay = 100 };
         tipStartup.SetToolTip(runStartup,
             "勾上：往 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run 写一条 GtaSub = 当前 exe 路径，" +
@@ -12169,6 +12258,7 @@ class SettingsForm : Form
         // 这些开关平时藏起来，点“更多设置”才在独立小窗里露面
         autoGame.Visible = exitWithGame.Visible = runStartup.Visible = hookCmd.Visible =
             checkLibs.Visible = verboseLog.Visible = false;
+        if (dualAuto != null) dualAuto.Visible = dualOn.Visible = dualOff.Visible = false;
         var reset = new Button { Text = "恢复默认", Left = 14, Top = 734, Width = 120, Height = 30 };
         reset.Click += (s2, e) => ResetDefaults();
         Controls.Add(reset);
@@ -13277,6 +13367,8 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
             UpdateHookHint();
             LoadSubSliders();
             SyncColorButtons();
+            loading = false;
+            SyncDualModeUi();
         }
         catch { }
         finally { loading = false; }
@@ -13365,6 +13457,28 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
         }
     }
 
+    void SyncDualModeUi()
+    {
+        if (dualAuto == null || dualOn == null || dualOff == null) return;
+        bool l = loading;
+        loading = true;
+        try
+        {
+            dualAuto.Checked = Style.DualMode == "auto";
+            dualOn.Checked = Style.DualMode == "on";
+            dualOff.Checked = Style.DualMode == "off";
+        }
+        finally { loading = l; }
+    }
+
+    void SetDualMode(string m)
+    {
+        if (loading) { SyncDualModeUi(); return; }
+        Style.DualMode = m;
+        SyncDualModeUi();
+        Apply();
+    }
+
     void ResetDefaults()
     {
         // 默认值 = 本机现在调好的这套（2026-12-07 固化）
@@ -13433,6 +13547,7 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
         Style.AutoScale = true;
         Style.CheckLibs = true; checkLibs.Checked = true;
         Style.VerboseLog = false; if (verboseLog != null) verboseLog.Checked = false;
+        Style.DualMode = "auto"; Style.DualTag = true; SyncDualModeUi();
         autoGame.Checked = true; exitWithGame.Checked = true;
         if (npcAlphaBar2 != null) npcAlphaBar2.Value = 100;
         if (npcAlphaVal2 != null) npcAlphaVal2.Text = "100%";
@@ -13701,8 +13816,8 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
 
 static class Program
 {
-    public const string Ver = "1.6.4";   // 版本号：发出去之后更新只换 exe，这里能看出对方跑的是哪版
-    public const int Rev = 5;            // 同版本小修修订号：Ver 不变也能靠它触发自动更新（0 = 首发）
+    public const string Ver = "1.6.5";   // 版本号：发出去之后更新只换 exe，这里能看出对方跑的是哪版
+    public const int Rev = 0;            // 同版本小修修订号：Ver 不变也能靠它触发自动更新（0 = 首发）
     // 引擎 resources.json 的绝对路径：客户端要拿它旁边的 npc/speaker_keys.json
     public static string ResourcesFile = "";
 
@@ -14238,7 +14353,8 @@ static class Program
         ini["police"] = Style.PoliceOn ? "on" : "off";
         ini["br_radio"] = Style.BrRadio ? "on" : "off";
         ini["br_npc"] = Style.BrNpc ? "on" : "off";
-        ini["dualsense"] = Style.DualSource ? "on" : "off";
+        ini["dualsense_mode"] = Style.DualMode;
+        ini["dualsense"] = Style.DualMode == "on" ? "on" : "off";   // 老版本只认 on/off，保留兼容
         ini["dualsense_match"] = Style.DualMatch;
         ini["source_tag"] = Style.DualTag ? "on" : "off";
         ini["police_size"] = Style.PoliceSize.ToString(CultureInfo.InvariantCulture);
@@ -14671,7 +14787,13 @@ static class Program
         Style.Downmix = true;   // 智能下混固定开启（选项已删）
         Style.StereoFold = Get(ini, "stereo_fold", "on") != "off";   // 2 ch 杜比折叠，默认开，可 A/B 关掉
         Style.VoiceHp = Get(ini, "voice_hp", "off") == "on";          // 60 Hz 高通，默认关
-        Style.DualSource = Get(ini, "dualsense", "off") == "on";      // 手柄扬声器第二路，默认关
+        // 手柄扬声器第二路：auto = 默认，检测到 DualSense 端点自动开；on/off 为手动强制。
+        // 老 ini 里没有 dualsense_mode：只有 dualsense=on 是用户手改的，其余（包括旧默认自动
+        // 写出的 off）一律迁移成 auto。
+        string dmode = (Get(ini, "dualsense_mode", "") ?? "").Trim().ToLowerInvariant();
+        if (dmode != "auto" && dmode != "on" && dmode != "off")
+            dmode = Get(ini, "dualsense", "off") == "on" ? "on" : "auto";
+        Style.DualMode = dmode;
         Style.DualMatch = Get(ini, "dualsense_match", "DualSense,Wireless Controller");
         if (Style.DualMatch.Trim().Length == 0) Style.DualMatch = "DualSense,Wireless Controller";
         Style.DualTag = Get(ini, "source_tag", "on") != "off";
@@ -14993,22 +15115,23 @@ static class Program
             }
             catch { }
 
-            // 手柄扬声器第二路：只枚举活动输出端点，按名字匹配（默认关键词 DualSense /
-            // Wireless Controller）。找不到就退回单路，和以前一模一样，不多花任何东西。
-            if (Style.DualSource)
+            // 手柄扬声器第二路：auto = 只枚举到匹配端点才开，找不到就静默退回单路（没手柄的人
+            // 零额外开销）；on = 强制尝试，找不到也打一行日志方便排查；off = 永不启用。
+            if (Style.DualMode != "off")
             {
                 var lp2 = new Loopback();
                 string info2;
-                if (lp2.StartByKeyword(Style.DualMatch, out info2))
+                if (lp2.StartByKeyword(Style.DualMatch, out info2, lp.EndpointId))
                 {
                     loop2 = lp2;
-                    Say("  手柄路 : WASAPI 回环 " + info2);
+                    Say("  手柄路 : WASAPI 回环 " + info2 + (Style.DualMode == "auto" ? "（自动检测）" : "（强制开）"));
                     Say("  手柄路 : " + lp2.DevName + "（与主路各压单声道后交错成 2 声道，同一个 worker）");
                 }
                 else
                 {
                     try { lp2.Dispose(); } catch { }
-                    Say("  手柄路 : 未找到 [" + Style.DualMatch + "]（" + info2 + "），按单路运行");
+                    if (Style.DualMode == "on")
+                        Say("  手柄路 : 未找到 [" + Style.DualMatch + "]（" + info2 + "），按单路运行");
                 }
             }
 
@@ -15032,12 +15155,20 @@ static class Program
                             : captions == "source" ? en
                             : (zh.Length > 0 && en.Length > 0 ? zh + "\n          " + en : (zh.Length > 0 ? zh : en));
                 if (show.Trim().Length == 0) return;
-                // 双源时标来源：ch1 是手柄扬声器那一路，ch0 是系统默认输出
+                // 双源时标来源：ch1 是手柄扬声器那一路，ch0 是系统默认输出。
+                // 引擎把 view 放在 channels 每条里（顶层 view 可能为空），这里兜底取出来。
+                string vv = view ?? "";
+                if (vv.Length == 0 && chans != null && chans.Count > 0)
+                {
+                    foreach (var cc in chans)
+                        if ((cc.Source ?? "") == (src ?? "") && (cc.Trans ?? "") == (tr ?? "")) { vv = cc.View ?? ""; break; }
+                    if (vv.Length == 0) vv = chans[0].View ?? "";
+                }
                 string tag = "";
                 if (loop2 != null && Style.DualTag)
                 {
-                    if (view == "ch1") tag = "[手柄] ";
-                    else if (view == "ch0") tag = "[系统] ";
+                    if (vv == "ch1") tag = "[手柄] ";
+                    else if (vv == "ch0") tag = "[系统] ";
                 }
                 Say(string.Format("[{0:HH:mm:ss.fff}]{1}{2} {3}{4}",
                     DateTime.Now,

@@ -547,12 +547,28 @@ static class UiTabs
             if (c is CheckBox && c.Top > 600) list.Add(c);
         list.Sort(delegate(Control a, Control b) { return a.Top.CompareTo(b.Top); });
 
-        int y = 42;
+        int y = 32;
         for (int i = 0; i < tops.Length && i < list.Count; i++)
         {
-            Put(list[i], p, 10, y, 490, 26);
-            y += 27;
+            Put(list[i], p, 10, y, 490, 24);
+            y += 24;
         }
+
+        // 手柄喇叭第二路：三态（自动 / 强制开 / 关），放在六个开关下面一行
+        Lab(p, "手柄喇叭", 10, y + 2, 62);
+        var dAuto = ByName(f, "dualModeAuto");
+        var dOn = ByName(f, "dualModeOn");
+        var dOff = ByName(f, "dualModeOff");
+        Put(dAuto, p, 74, y, 62, 26, true);
+        Put(dOn, p, 140, y, 68, 26, true);
+        Put(dOff, p, 212, y, 50, 26, true);
+        var dualTip = new ToolTip { AutoPopDelay = 15000, InitialDelay = 250, ReshowDelay = 120 };
+        if (dAuto != null) dualTip.SetToolTip(dAuto,
+            "推荐。启动时检测到 PS5 手柄（DualSense / Wireless Controller）的 USB 音频端点才自动开第二路；\n没插手柄完全按原来的单路跑，零额外开销。");
+        if (dOn != null) dualTip.SetToolTip(dOn,
+            "强制尝试采集手柄端点：找不到也会在日志里写一行「手柄路 : 未找到…」，方便排查；\n没手柄时行为和单路一样。");
+        if (dOff != null) dualTip.SetToolTip(dOff,
+            "只用系统默认输出这一路，永不采集手柄喇叭。\n如果你的游戏只是把电台送到手柄喇叭、系统输出听不到，选「关」就识别不到这部分电台。");
 
         // 「显示模式」这词没人看得懂：它管的其实是"字幕贴在哪块显示器上"。
         // 跟随游戏 = 跟游戏窗口所在的那块屏；记住位置 = 钉在用户把它拖过去的那块屏。
@@ -574,18 +590,18 @@ static class UiTabs
         if (more != null)
         {
             more.Text = "游戏识别…";
-            Put(more, p, 272, 264, 150, 32);
+            Put(more, p, 272, 260, 150, 32);
         }
 
-        Hint(p, "启动方式挑一个：开机自启 · 随游戏打开（限脚本）· 启动器快捷方式。", 10, 210, 490, 24);
-        Hint(p, "热键不习惯可以改，也能整个关掉 —— 点下面的「快捷键…」。", 10, 234, 490, 24);
+        Hint(p, "启动方式挑一个：开机自启 · 随游戏打开（限脚本）· 启动器快捷方式。", 10, 208, 490, 22);
+        Hint(p, "热键不习惯可以改，也能整个关掉 —— 点下面的「快捷键…」。", 10, 232, 490, 22);
 
         // 启动器是 GUI 直接拉游戏（伏特加那种）时钩子挂不上去，只能反过来做：
         // 快捷方式先起插件，插件站稳了再把启动器拉起来。
         var mkLink = new Button
         {
             Text = "启动器快捷方式…",
-            Bounds = new Rectangle(S(10), S(264), S(150), S(32)),
+            Bounds = new Rectangle(S(10), S(260), S(150), S(32)),
             FlatStyle = FlatStyle.Flat,
             UseVisualStyleBackColor = false,
             Font = host != null ? host.Font : SystemFonts.DefaultFont
@@ -597,7 +613,7 @@ static class UiTabs
         var hotBtn = new Button
         {
             Text = "快捷键…",
-            Bounds = new Rectangle(S(166), S(264), S(100), S(32)),
+            Bounds = new Rectangle(S(166), S(260), S(100), S(32)),
             FlatStyle = FlatStyle.Flat,
             UseVisualStyleBackColor = false,
             Font = host != null ? host.Font : SystemFonts.DefaultFont
@@ -607,11 +623,11 @@ static class UiTabs
         BtnTone(hotBtn);
 
         // 色调开关（深↔浅）：原来在自绘标题栏上，现挪到「系统」页最底下一行
-        Lab(p, "深色模式", 10, 300, 60, 26);
+        Lab(p, "深色模式", 10, 298, 60, 26);
         var toneSw = Theme2.CreateThemeSwitch();
         if (toneSw != null)
         {
-            toneSw.Bounds = new Rectangle(S(70), S(302), S(46), S(22));
+            toneSw.Bounds = new Rectangle(S(70), S(300), S(46), S(22));
             p.Controls.Add(toneSw);
             toneSw.BringToFront();
         }
@@ -662,6 +678,16 @@ static class UiTabs
     {
         foreach (Control c in parent.Controls)
             if (c.Text != null && c.Text.StartsWith(prefix)) return c;
+        return null;
+    }
+
+    static Control ByName(Control root, string name)
+    {
+        foreach (Control c in root.Controls)
+        {
+            if (c.Name == name) return c;
+            if (c.HasChildren) { var r = ByName(c, name); if (r != null) return r; }
+        }
         return null;
     }
 
