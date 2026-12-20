@@ -378,6 +378,37 @@ class Loopback : IDisposable
         catch (Exception ex) { info = ex.Message; return false; }
     }
 
+    // 只查询当前是否存在匹配的输出端点（不打开采集），供第二路的热插拔监听使用
+    public static bool HasMatchingRenderEndpoint(string kws, string skipId)
+    {
+        if (kws == null) kws = "";
+        var keys = new List<string>();
+        foreach (var raw in kws.Split(new char[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            string k = raw.Trim().ToLowerInvariant();
+            if (k.Length > 0) keys.Add(k);
+        }
+        if (keys.Count == 0) return false;
+        try
+        {
+            var list = ActiveDevices();
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (!string.IsNullOrEmpty(skipId))
+                {
+                    string did = null;
+                    try { list[i].GetId(out did); } catch { did = null; }
+                    if (!string.IsNullOrEmpty(did) && did == skipId) continue;
+                }
+                string nm = (DeviceName(list[i]) ?? "").ToLowerInvariant();
+                for (int k = 0; k < keys.Count; k++)
+                    if (nm.IndexOf(keys[k], StringComparison.Ordinal) >= 0) return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
     // 换端点但保留队列/时间轴：worker 靠 GAP 重新对齐，不用重启子进程
     public bool SwitchTo(IMMDevice dev, out string info)
     {
@@ -15196,7 +15227,9 @@ static class Program
         MusicHud mh = null;
 
         // 采集 + 引擎按需启停：跟随游戏时游戏起来才启动，游戏关掉就停
-        // 先声明再赋值：startEngine 内部回调 stopEngine/startEngine 自身
+        // 先声明再赋值：startEngine 内部的热插拔重启需要回调 stopEngine/startEngine 自身
+        long lastHotplugRestartUs = 0;   // 上次热插拔重建时刻（跨 startEngine 保留 10 秒冷却）
+        int hotplugRetry = 0;            // 端点存在但第二路打开失败的重试次数（拔出或连上后复位）
         Action startEngine = null;
         Action stopEngine = null;
         startEngine = () =>
@@ -15507,6 +15540,79 @@ static class Program
                 : new Thread(() => w.Pump(lp.Queue)) { IsBackground = true, Name = "pump" };
             pump.Start();
 
+            // 手柄热插拔：官方只在启动时扫一次第二路，手柄晚插/拔出重连会一直停留在单路。
+            // 这里轻量轮询匹配端点，连续确认稳定后走现有 stopEngine/startEngine 重建（仍是一个 worker 交错 2 声道）。
+            if (Style.DualMode != "off")
+            {
+                var baseLoop = lp;
+                var baseWorker = w;
+                bool hadDual = loop2 != null;
+                string mainId = lp.EndpointId;
+                var baseSecond = loop2;          // 本次启动的第二路实例（采集线程失效时据此感知）
+                if (hadDual) hotplugRetry = 0;   // 第二路已连上，复位打开失败重试计数
+                var hot = new Thread(() =>
+                {
+                    const int NeedConfirm = 2;      // 连续 2 次探测到端点才算稳定（约 5 秒）
+                    const int MaxOpenRetry = 3;     // 端点存在但第二路打开失败的重试上限
+                    bool linked = hadDual;          // 当前是否认为第二路已连上（只以 hadDual 为基准，不再按端点存在预置）
+                    int confirm = 0;                // 连续 present 计数
+                    while (loop == baseLoop && worker == baseWorker)
+                    {
+                        Thread.Sleep(2500);
+                        if (loop != baseLoop || worker != baseWorker) return;
+                        bool present;
+                        try { present = Loopback.HasMatchingRenderEndpoint(Style.DualMatch, mainId); }
+                        catch { continue; }
+                        bool lost = linked && baseSecond != null && baseSecond.DeviceLost;
+                        if (!present || lost)
+                        {
+                            // 端点不在或采集线程已因端点失效退出：仅在端点确实拔出时复位重试额度，
+                            // 避免端点仍在但持续打开/失效时绕过 MaxOpenRetry 无限重启 worker
+                            confirm = 0;
+                            if (!present) hotplugRetry = 0;
+                            if (linked)
+                            {
+                                linked = false;
+                                string dmsg = lost ? "[手柄] DualSense 采集已失效，等待重新连接"
+                                                   : "[手柄] DualSense 输出端点已断开，等待重新连接";
+                                Say(dmsg);
+                            }
+                            if (!present) continue;
+                            // 端点仍在（快速拔插/驱动重启）：往下走确认计数，稳定后重建第二路
+                        }
+                        if (linked) { confirm = 0; continue; }
+                        if (++confirm < NeedConfirm) continue;
+                        if (hotplugRetry >= MaxOpenRetry)
+                        {
+                            // 重试耗尽：保持单路，等拔出复位计数后再试，避免无限重启 worker
+                            confirm = 0;
+                            continue;
+                        }
+                        long nowUs = Worker.NowUs();
+                        if (lastHotplugRestartUs != 0 && nowUs - lastHotplugRestartUs < 10000000L)
+                            continue;   // 跨重启冷却中（10 秒），下个周期再判断
+                        Say("[手柄] 检测到 DualSense 输出端点变化，重建双路采集");
+                        hotplugRetry++;
+                        lastHotplugRestartUs = nowUs;
+                        Action restart = () =>
+                        {
+                            if (loop != baseLoop || worker != baseWorker) return;
+                            if (stopEngine != null) stopEngine();
+                            if (startEngine != null) startEngine();
+                        };
+                        if (hud)
+                        {
+                            // HUD 模式只在 UI 线程重建；HUD 已销毁/句柄失效或投递失败时放弃本次，不回退后台线程
+                            if (h == null || h.IsDisposed || !h.IsHandleCreated) return;
+                            try { h.BeginInvoke(restart); } catch { return; }
+                        }
+                        else restart();
+                        return;
+                    }
+                }) { IsBackground = true, Name = "dualsense-hotplug" };
+                hot.Start();
+            }
+
             if (Worker.DebugRaw)
             {
                 var stats = new Thread(() =>
@@ -15594,6 +15700,29 @@ static class Program
                 {
                     Thread.Sleep(2000);
                     if (loop != lp2) return;
+                    if (lp2.DeviceLost)
+                    {
+                        long nowUs = Worker.NowUs();
+                        if (lastHotplugRestartUs != 0 && nowUs - lastHotplugRestartUs < 10000000L)
+                            continue;
+                        lastHotplugRestartUs = nowUs;
+                        string lmsg = "[采集] 主输出端点采集已失效（" + lp2.DevName + "），重建采集与引擎";
+                        Say(lmsg);
+                        var baseWorkerMain = w;
+                        Action restartMain = () =>
+                        {
+                            if (loop != lp2 || worker != baseWorkerMain) return;
+                            if (stopEngine != null) stopEngine();
+                            if (startEngine != null) startEngine();
+                        };
+                        if (hud)
+                        {
+                            if (h == null || h.IsDisposed || !h.IsHandleCreated) return;
+                            try { h.BeginInvoke(restartMain); } catch { return; }
+                        }
+                        else restartMain();
+                        return;
+                    }
                     tick++;
                     // 插件开起来 6 秒后看一次；游戏刚打开时由跟随定时器置位
                     if (tick == 3) { Hud.ProbeReason = "插件启动"; Hud.ProbeRequested = true; }
