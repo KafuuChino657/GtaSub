@@ -175,9 +175,9 @@ interface IAudioClient
 [ComImport, Guid("C8ADBD64-E71E-48A0-A4DE-185C395CD317"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 interface IAudioCaptureClient
 {
-    int GetBuffer(out IntPtr data, out uint numFrames, out uint flags, out ulong devicePosition, out ulong qpcPosition);
-    int ReleaseBuffer(uint numFrames);
-    int GetNextPacketSize(out uint numFrames);
+    [PreserveSig] int GetBuffer(out IntPtr data, out uint numFrames, out uint flags, out ulong devicePosition, out ulong qpcPosition);
+    [PreserveSig] int ReleaseBuffer(uint numFrames);
+    [PreserveSig] int GetNextPacketSize(out uint numFrames);
 }
 
 // DirectComposition 后端（dcomp_shim.dll）：只负责把一张预乘 BGRA 位图贴进 DComp 表面并提交，
@@ -284,6 +284,8 @@ class Loopback : IDisposable
     bool downmix;                       // 采集到多声道时由本机先混成单声道
     float[] dmW;                        // 各声道的混音权重（已归一化）
     bool stereoFold;                    // 2 声道端点的杜比/HRTF 适配：左右折叠成单声道
+    public bool FrontPairOnly;          // 仅第二路用：4 声道及以上只取声道 0,1（内置扬声器），丢弃触觉等其余声道
+    bool frontPair;                     // 本次 Open 是否命中 FrontPairOnly（channels >= 4）
     float sfSignR = 1f;                 // 右声道极性（反相时翻成 -1，锁存避免来回跳）
     int sfAntiCnt;                      // 连续判定反相的包数
     // 人声高通（去杜比/Atmos 带来的低频轰鸣），二阶 RBJ，固定 60 Hz
@@ -295,6 +297,7 @@ class Loopback : IDisposable
     public string EndpointId { get { return devId ?? ""; } }
     Thread thread;
     volatile bool running;
+    public volatile bool DeviceLost;    // 端点被拔出/失效导致本路采集线程退出（热插拔监听据此重连）
     List<float> pending = new List<float>(65536);
     double phase;
     public long CapturedFrames;
@@ -330,6 +333,9 @@ class Loopback : IDisposable
         }
         catch (Exception ex)
         {
+            try { if (client != null) client.Stop(); } catch { }
+            client = null;
+            capture = null;
             info = ex.Message;
             return false;
         }
@@ -370,6 +376,37 @@ class Loopback : IDisposable
             return false;
         }
         catch (Exception ex) { info = ex.Message; return false; }
+    }
+
+    // 只查询当前是否存在匹配的输出端点（不打开采集），供第二路的热插拔监听使用
+    public static bool HasMatchingRenderEndpoint(string kws, string skipId)
+    {
+        if (kws == null) kws = "";
+        var keys = new List<string>();
+        foreach (var raw in kws.Split(new char[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            string k = raw.Trim().ToLowerInvariant();
+            if (k.Length > 0) keys.Add(k);
+        }
+        if (keys.Count == 0) return false;
+        try
+        {
+            var list = ActiveDevices();
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (!string.IsNullOrEmpty(skipId))
+                {
+                    string did = null;
+                    try { list[i].GetId(out did); } catch { did = null; }
+                    if (!string.IsNullOrEmpty(did) && did == skipId) continue;
+                }
+                string nm = (DeviceName(list[i]) ?? "").ToLowerInvariant();
+                for (int k = 0; k < keys.Count; k++)
+                    if (nm.IndexOf(keys[k], StringComparison.Ordinal) >= 0) return true;
+            }
+        }
+        catch { }
+        return false;
     }
 
     // 换端点但保留队列/时间轴：worker 靠 GAP 重新对齐，不用重启子进程
@@ -429,23 +466,25 @@ class Loopback : IDisposable
 
             IntPtr pfmt;
             hr = client.GetMixFormat(out pfmt);
-            if (hr != 0) { info = "GetMixFormat 0x" + hr.ToString("X8"); return false; }
+            if (hr != 0) { info = "GetMixFormat 0x" + hr.ToString("X8"); client = null; return false; }
             var fmt = (WAVEFORMATEX)Marshal.PtrToStructure(pfmt, typeof(WAVEFORMATEX));
             channels = fmt.nChannels; srcRate = (int)fmt.nSamplesPerSec;
             // 多声道（7.1 / 杜比空间音效）不再原样交给 worker：引擎那边下混时只认中置+左右，
             // 环绕、高度、低音全是 0 权重，而杜比增强会把对白做成对象音散到左右+环绕+高度上，
             // 于是识别端基本拿不到人声（表现就是"识别不了音频"）。这里自己按全通道权重混成
             // 一路单声道，再送出去：环绕/高度照样参与，视图也从最多 9 个降到 1 个。
-            downmix = Style.Downmix && channels > 2;
+            frontPair = FrontPairOnly && channels >= 4;
+            downmix = Style.Downmix && channels > 2 && !frontPair;
             // 2 声道端点：杜比耳机版（Atmos for Headphones / Sonic）多数机器上回环仍是 2 ch，
             // 人声已经被 HRTF 打散到左右两侧、加了早期反射、左右还带相位差，原样交给识别端同样"听不清"。
             // 所以 2 ch 也要折叠成单声道：同相相加、反相翻极性、只有一侧有声时把那一侧提起来。
             stereoFold = Style.Downmix && Style.StereoFold && channels == 2;
-            if (downmix || stereoFold)
+            if (frontPair || downmix || stereoFold)
             {
                 outCh = 1;
                 ChannelMask = 4;
-                if (downmix) dmW = DownmixWeights(channels);
+                if (frontPair) dmW = null;
+                else if (downmix) dmW = DownmixWeights(channels);
                 else { dmW = new float[] { 0.5f, 0.5f }; sfSignR = 1f; sfAntiCnt = 0; }
                 voiceHp = Style.VoiceHp;   // 默认关：见 Style.VoiceHp 注释
                 if (voiceHp)
@@ -470,23 +509,24 @@ class Loopback : IDisposable
                 int sub = Marshal.ReadInt32(pfmt, 24);
                 if (sub == 1) fmtFloat = false;
                 else if (sub == 3) fmtFloat = true;
-                else { info = "不支持的扩展格式 sub=" + sub + " bits=" + fmt.wBitsPerSample; return false; }
+                else { info = "不支持的扩展格式 sub=" + sub + " bits=" + fmt.wBitsPerSample; client = null; return false; }
             }
             isFloat = fmtFloat;
             if (!isFloat && fmt.wBitsPerSample != 16)
             {
                 info = "不支持的采样格式 tag=" + fmt.wFormatTag + " bits=" + fmt.wBitsPerSample;
+                client = null;
                 return false;
             }
 
             const uint LOOPBACK = 0x00020000;
             hr = client.Initialize(0, LOOPBACK, 2000000, 0, pfmt, IntPtr.Zero);
-            if (hr != 0) { info = "Initialize(loopback) 0x" + hr.ToString("X8"); return false; }
+            if (hr != 0) { info = "Initialize(loopback) 0x" + hr.ToString("X8"); client = null; return false; }
 
             Guid iidCap = new Guid("C8ADBD64-E71E-48A0-A4DE-185C395CD317");
             object oc;
             hr = client.GetService(ref iidCap, out oc);
-            if (hr != 0) { info = "GetService 0x" + hr.ToString("X8"); return false; }
+            if (hr != 0) { info = "GetService 0x" + hr.ToString("X8"); client = null; return false; }
             capture = (IAudioCaptureClient)oc;
 
             // 端点电平表：和回环峰值对照用
@@ -500,8 +540,9 @@ class Loopback : IDisposable
             catch { meter = null; }
 
             hr = client.Start();
-            if (hr != 0) { info = "Start 0x" + hr.ToString("X8"); return false; }
+            if (hr != 0) { info = "Start 0x" + hr.ToString("X8"); client = null; capture = null; return false; }
 
+            DeviceLost = false;
             running = true;
             thread = new Thread(Loop) { IsBackground = true, Priority = ThreadPriority.AboveNormal, Name = "wasapi-loopback" };
             thread.Start();
@@ -510,14 +551,18 @@ class Loopback : IDisposable
             try { devId = null; dev.GetId(out devId); } catch { devId = null; }
             FmtDesc = string.Format("{0} ch, {1} Hz, {2} bit", channels, srcRate, fmt.wBitsPerSample);
             LastLoudUs = Worker.NowUs();
-            info = string.Format("{0} ch, {1} Hz, {2} bit{3}{4}{5}", channels, srcRate, fmt.wBitsPerSample,
+            info = string.Format("{0} ch, {1} Hz, {2} bit{3}{4}{5}{6}", channels, srcRate, fmt.wBitsPerSample,
                                  srcRate > OutRate + 1000 ? "，抗混叠 6.8k" : "",
                                  downmix ? "，已按声道能量自适应下混成单声道" : "",
-                                 stereoFold ? "，左右已折叠成单声道（杜比/HRTF 适配）" : "");
+                                 stereoFold ? "，左右已折叠成单声道（杜比/HRTF 适配）" : "",
+                                 frontPair ? "，仅取声道 0,1（丢弃其余声道）" : "");
             return true;
         }
         catch (Exception ex)
         {
+            try { if (client != null) client.Stop(); } catch { }
+            client = null;
+            capture = null;
             info = ex.Message;
             return false;
         }
@@ -703,6 +748,8 @@ class Loopback : IDisposable
             fs2 = new double[ch * 3];
         }
 
+        try
+        {
         while (running)
         {
             if (RecSeconds > 0 && !recOpened)
@@ -712,17 +759,24 @@ class Loopback : IDisposable
             }
             uint packet;
             int hr = capture.GetNextPacketSize(out packet);
-            if (hr != 0) { Thread.Sleep(10); continue; }
-            if (packet == 0) { Thread.Sleep(5); continue; }
+            if (hr < 0) { DeviceLost = true; break; }   // 失败码（端点失效/重连中）：结束本路线程，不拖垮进程
+            if (hr != 0 || packet == 0) { Thread.Sleep(5); continue; }   // 成功码（如 AUDCLNT_S_BUFFER_EMPTY）只是暂时没数据
 
             while (packet > 0)
             {
                 IntPtr data; uint frames; uint flags; ulong dp, qp;
-                if (capture.GetBuffer(out data, out frames, out flags, out dp, out qp) != 0) break;
+                int ghr = capture.GetBuffer(out data, out frames, out flags, out dp, out qp);
+                if (ghr < 0) { DeviceLost = true; break; }
+                if (ghr != 0 || frames == 0) { Thread.Sleep(5); break; }   // 暂时没包（成功码），避免空转
                 int n = (int)frames * channels;
                 if (n > scratch.Length) { scratch = new float[n * 2]; shrt = new short[n * 2]; }
 
-                if (isFloat) Marshal.Copy(data, scratch, 0, n);
+                if (isFloat)
+                {
+                    Marshal.Copy(data, scratch, 0, n);
+                    for (int i = 0; i < n; i++)
+                        if (float.IsNaN(scratch[i]) || float.IsInfinity(scratch[i])) scratch[i] = 0f;
+                }
                 else
                 {
                     Marshal.Copy(data, shrt, 0, n);
@@ -733,10 +787,25 @@ class Loopback : IDisposable
 
                 // 记一下这一包有多响：看门狗靠它区分"没采到数据"和"采到了但是静音"
                 float pk = 0f;
-                for (int i = 0; i < n; i++)
+                if (frontPair)
                 {
-                    float a = scratch[i] < 0 ? -scratch[i] : scratch[i];
-                    if (a > pk) pk = a;
+                    // 只统计声道 0,1；2,3 等触觉/其余声道不参与
+                    for (int f2 = 0; f2 < frames; f2++)
+                    {
+                        float a0 = scratch[f2 * inCh], a1 = scratch[f2 * inCh + 1];
+                        if (a0 < 0) a0 = -a0;
+                        if (a1 < 0) a1 = -a1;
+                        if (a0 > pk) pk = a0;
+                        if (a1 > pk) pk = a1;
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < n; i++)
+                    {
+                        float a = scratch[i] < 0 ? -scratch[i] : scratch[i];
+                        if (a > pk) pk = a;
+                    }
                 }
                 Peak = pk;
                 if (pk > 0.002f) LastLoudUs = Worker.NowUs();
@@ -864,7 +933,32 @@ class Loopback : IDisposable
                 for (int f = 0; f < frames; f++)
                 {
                     int b = f * inCh;
-                    if (downmix)
+                    if (frontPair)
+                    {
+                        // 手柄扬声器第二路：只平均内置扬声器声道 0,1，2,3 等触觉声道完全不参与
+                        double x = (scratch[b] + scratch[b + 1]) * 0.5;
+                        if (x > 0.95) x = 0.95 + 0.05 * Math.Tanh((x - 0.95) * 20);
+                        else if (x < -0.95) x = -0.95 - 0.05 * Math.Tanh((-x - 0.95) * 20);
+                        if (voiceHp)
+                        {
+                            double y = hpB0 * x + hpX1;
+                            hpX1 = hpB1 * x - hpA1 * y + hpX2;
+                            hpX2 = hpB2 * x - hpA2 * y;
+                            x = y;
+                        }
+                        if (antialias)
+                        {
+                            for (int k = 0; k < 3; k++)
+                            {
+                                double y = lb0[k] * x + fs1[k];
+                                fs1[k] = lb1[k] * x - la1[k] * y + fs2[k];
+                                fs2[k] = lb2[k] * x - la2[k] * y;
+                                x = y;
+                            }
+                        }
+                        pending.Add((float)x);
+                    }
+                    else if (downmix)
                     {
                         // 多声道先按权重混成一路：中置为主，左右次之，侧/后环绕也留能量，
                         // 低音声道不含人声直接 0。混完再走低通，只占一路滤波器状态
@@ -958,7 +1052,8 @@ class Loopback : IDisposable
                     }
                 }
                 CapturedFrames += frames;
-                capture.ReleaseBuffer(frames);
+                int rhr = capture.ReleaseBuffer(frames);
+                if (rhr < 0) { DeviceLost = true; break; }
 
                 // 16k 重采样（线性插值，按整帧处理，保持声道交错）
                 int pf = pending.Count / ch;
@@ -986,8 +1081,22 @@ class Loopback : IDisposable
                 int dropF = Math.Min((int)phase, pf - 1);
                 if (dropF > 0) { pending.RemoveRange(0, dropF * ch); phase -= dropF; }
 
-                if (capture.GetNextPacketSize(out packet) != 0) break;
+                int nhr = capture.GetNextPacketSize(out packet);
+                if (nhr < 0) { DeviceLost = true; break; }
+                if (nhr != 0) { packet = 0; break; }   // 成功码（缓冲暂时取空），结束本次内层循环
             }
+            if (DeviceLost) break;
+        }
+        }
+        catch (Exception)
+        {
+            // 拔出/切换端点时 WASAPI 可能直接抛 COMException（AUDCLNT_E_DEVICE_INVALIDATED）：
+            // 只结束这一路采集线程，由热插拔/看门狗重建，不能让它终止整个进程
+            if (running) DeviceLost = true;
+        }
+        finally
+        {
+            running = false;
         }
     }
 
@@ -1094,12 +1203,23 @@ class Worker
     Process proc;
     Stream stdin;
     StreamReader stdout;
+    readonly object sendLock = new object();
     long lastEndUs;
 
     public event Action<string, string, long, string, string, List<ChanCap>, string, string> OnCaption;   // source, translation, validUntilUs, speaker, source_kind, channels, voice, view
     public event Action<Dictionary<string, object>> OnMusic;       // music 快照（可能为 null）
     public event Action<Dictionary<string, object>> OnPolice;      // 警情 status 快照（可能为 null）
     public event Action<string> OnStatus;
+    public event Action Exited;        // 子进程意外退出（非本端 Stop）：用于自动重建引擎
+    int exitNotified;
+
+    void NotifyExited()
+    {
+        if (Stopping) return;
+        if (System.Threading.Interlocked.Exchange(ref exitNotified, 1) != 0) return;
+        var eh = Exited;
+        if (eh != null) { try { eh(); } catch { } }
+    }
 
     public Worker(string python, string app, string db, string cfg, string captions, int offsetMs, string iniPath, string resources)
     {
@@ -1185,9 +1305,12 @@ class Worker
         WriteI64(head, ref p, playoutUs);
         WriteU32(head, ref p, (uint)(payload == null ? 0 : payload.Length));
         WriteU32(head, ref p, 0);
-        stdin.Write(head, 0, 32);
-        if (payload != null && payload.Length > 0) stdin.Write(payload, 0, payload.Length);
-        stdin.Flush();
+        lock (sendLock)
+        {
+            stdin.Write(head, 0, 32);
+            if (payload != null && payload.Length > 0) stdin.Write(payload, 0, payload.Length);
+            stdin.Flush();
+        }
     }
 
     static void WriteU32(byte[] b, ref int p, uint v) { BitConverter.GetBytes(v).CopyTo(b, p); p += 4; }
@@ -1219,7 +1342,7 @@ class Worker
                 q.Clear();
                 if (now - lastGapUs > 500000)
                 {
-                    try { SendFrame(TYPE_GAP, 1, now, new byte[0]); } catch { return; }
+                    try { SendFrame(TYPE_GAP, 1, now, new byte[0]); } catch { NotifyExited(); return; }
                     lastGapUs = now;
                     // 启动后第一次（引擎刚就绪、还没发过音频）不刷这条，正常运行时才提示
                     if (OnStatus != null && lastEndUs != 0 && runClock.ElapsedMilliseconds > 10000)
@@ -1234,7 +1357,7 @@ class Worker
                 q.Clear();
                 if (now - lastGapUs > 300000)
                 {
-                    try { SendFrame(TYPE_GAP, 1, now, new byte[0]); } catch { return; }
+                    try { SendFrame(TYPE_GAP, 1, now, new byte[0]); } catch { NotifyExited(); return; }
                     lastGapUs = now;
                 }
                 lastEndUs = 0;
@@ -1254,6 +1377,7 @@ class Worker
                 {
                     if (Stopping) return;      // 主动重启时写管道必然失败，别当成故障刷日志
                     if (OnStatus != null) OnStatus("管道写入失败: " + ex.Message);
+                    NotifyExited();
                     return;
                 }
             }
@@ -1261,14 +1385,16 @@ class Worker
         }
         if (OnStatus != null)
             OnStatus("worker 已退出" + (proc.HasExited ? "（code=" + proc.ExitCode + "）" : ""));
+        NotifyExited();
     }
 
     // 双源：两路各压成单声道，交错成 2 声道送进同一个 worker（ch0=系统，ch1=手柄扬声器）。
     // 一个识别进程、一条时间轴，内存不翻倍；引擎按声道视图分别识别，互不混音。
-    public void PumpDual(SampleQueue a, SampleQueue b)
+    public void PumpDual(SampleQueue a, SampleQueue b, Func<bool> aLost = null, Func<bool> bLost = null)
     {
         const int CH = 2;
         const int FRAMES = 2048;                 // 每块 128 ms
+        const long STARVE_US = 600000;           // 600 ms 无数据即补静音，早于 900 ms 积压重置
         var fa = new float[FRAMES];
         var fb = new float[FRAMES];
         var mix = new float[FRAMES * CH];
@@ -1290,7 +1416,7 @@ class Worker
                 a.Clear(); b.Clear();
                 if (now - lastGapUs > 500000)
                 {
-                    try { SendFrame(TYPE_GAP, 1, now, new byte[0]); } catch { return; }
+                    try { SendFrame(TYPE_GAP, 1, now, new byte[0]); } catch { NotifyExited(); return; }
                     lastGapUs = now;
                     if (OnStatus != null && lastEndUs != 0 && runClock.ElapsedMilliseconds > 10000)
                         OnStatus("积压 " + backlogMs.ToString() + " ms，已丢弃并重置时间轴");
@@ -1305,7 +1431,7 @@ class Worker
                 a.Clear(); b.Clear();
                 if (now - lastGapUs > 300000)
                 {
-                    try { SendFrame(TYPE_GAP, 1, now, new byte[0]); } catch { return; }
+                    try { SendFrame(TYPE_GAP, 1, now, new byte[0]); } catch { NotifyExited(); return; }
                     lastGapUs = now;
                 }
                 lastEndUs = 0;
@@ -1315,10 +1441,12 @@ class Worker
 
             bool hasA = a.Count >= FRAMES, hasB = b.Count >= FRAMES;
             if (!hasA && !hasB) { Thread.Sleep(5); continue; }
-            // 某一路 1.5 秒完全没数据（设备被拔/流断了）：补静音，别把另一路卡死。
+            // 某一路已失效（DeviceLost）或 600 ms 完全没数据（设备被拔/流断了）：立即补静音，别卡死另一路也别触发 900 ms 积压清零。
             // 手柄只是「没说话」时回环照样在送静音包，不会走到这里。
-            bool padA = !hasA && now - starveA >= 1500000;
-            bool padB = !hasB && now - starveB >= 1500000;
+            bool lostA = aLost != null && aLost();
+            bool lostB = bLost != null && bLost();
+            bool padA = !hasA && (lostA || now - starveA >= STARVE_US);
+            bool padB = !hasB && (lostB || now - starveB >= STARVE_US);
             if (!hasA && !padA) { if (hasB) { Thread.Sleep(5); continue; } }
             if (!hasB && !padB) { if (hasA) { Thread.Sleep(5); continue; } }
             if (hasA) a.Take(fa, FRAMES); else for (int i = 0; i < FRAMES; i++) fa[i] = 0f;
@@ -1335,13 +1463,15 @@ class Worker
             }
             catch (Exception ex)
             {
-                if (Stopping) return;
-                if (OnStatus != null) OnStatus("管道写入失败: " + ex.Message);
-                return;
+                    if (Stopping) return;
+                    if (OnStatus != null) OnStatus("管道写入失败: " + ex.Message);
+                    NotifyExited();
+                    return;
             }
         }
         if (OnStatus != null)
             OnStatus("worker 已退出" + (proc.HasExited ? "（code=" + proc.ExitCode + "）" : ""));
+        NotifyExited();
     }
 
     void ReadLoop()
@@ -1424,6 +1554,10 @@ class Worker
             }
         }
         catch { }
+        finally
+        {
+            NotifyExited();
+        }
     }
 
     // 多路同时命中时 worker 会把各路放进 channels，单独取出才能让警情和电台各走各的条
@@ -1473,8 +1607,9 @@ class Worker
         Stopping = true;
         try
         {
-            SendFrame(TYPE_QUIT, 1, 0, null);
-            if (!proc.WaitForExit(3000)) proc.Kill();
+            if (stdin != null && proc != null && !proc.HasExited)
+                SendFrame(TYPE_QUIT, 1, 0, null);
+            if (proc != null && !proc.WaitForExit(3000)) proc.Kill();
         }
         catch { }
     }
@@ -14670,7 +14805,19 @@ static class Program
         // 快捷方式模式：插件自己先站稳（HUD / 采集 / 跟随都要一两秒），再把启动器拉起来
         if (!string.IsNullOrEmpty(launchTarget)) KickLauncher(launchTarget, launchArgs, 2200);
         if (hud) LogPath = Path.Combine(dir, "gtasub.log");
-        if (LogPath != null) { try { File.WriteAllText(LogPath, "=== GtaSub " + DateTime.Now + " ===" + Environment.NewLine, Encoding.UTF8); } catch { } }
+        if (LogPath != null)
+        {
+            try
+            {
+                if (File.Exists(LogPath))
+                {
+                    string prev = Path.Combine(Path.GetDirectoryName(LogPath), "gtasub.prev.log");
+                    try { File.Copy(LogPath, prev, true); } catch { }
+                }
+                File.WriteAllText(LogPath, "=== GtaSub " + DateTime.Now + " ===" + Environment.NewLine, Encoding.UTF8);
+            }
+            catch { }
+        }
         var ini = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         string iniSrc = iniPath;
         if (!File.Exists(iniSrc))
@@ -15092,7 +15239,12 @@ static class Program
         MusicHud mh = null;
 
         // 采集 + 引擎按需启停：跟随游戏时游戏起来才启动，游戏关掉就停
-        Action startEngine = () =>
+        // 先声明再赋值：startEngine 内部的热插拔重启需要回调 stopEngine/startEngine 自身
+        long lastHotplugRestartUs = 0;   // 上次热插拔重建时刻（跨 startEngine 保留 10 秒冷却）
+        int hotplugRetry = 0;            // 端点存在但第二路打开失败的重试次数（拔出或连上后复位）
+        Action startEngine = null;
+        Action stopEngine = null;
+        startEngine = () =>
         {
             if (Hud.NoEngine) { Say("  [自测] 跳过引擎（只验 HUD / 布局）"); return; }
             if (worker != null) return;
@@ -15100,7 +15252,9 @@ static class Program
             string info;
             if (!lp.Start(out info))
             {
-                Say("回环采集启动失败: " + info);
+                string msg = "回环采集启动失败: " + info;
+                Say(msg);
+                Hud.Log("[采集] " + msg);
                 return;
             }
             Say("  采集 : WASAPI 回环 " + info);
@@ -15120,6 +15274,7 @@ static class Program
             if (Style.DualMode != "off")
             {
                 var lp2 = new Loopback();
+                lp2.FrontPairOnly = true;   // 4 声道及以上仅取声道 0,1（内置扬声器），丢弃 2,3 等触觉声道
                 string info2;
                 if (lp2.StartByKeyword(Style.DualMatch, out info2, lp.EndpointId))
                 {
@@ -15147,7 +15302,34 @@ static class Program
                 w.AudioChannels = lp.Channels;
                 w.AudioMask = lp.ChannelMask;
             }
-            w.OnStatus += s => Say("[引擎] " + s);
+            w.OnStatus += s =>
+            {
+                Say("[引擎] " + s);
+                if (s != null && (s.IndexOf("退出", StringComparison.Ordinal) >= 0
+                    || s.IndexOf("失败", StringComparison.Ordinal) >= 0
+                    || s.IndexOf("错误", StringComparison.Ordinal) >= 0
+                    || s.IndexOf("stderr:", StringComparison.Ordinal) >= 0
+                    || s.IndexOf("积压", StringComparison.Ordinal) >= 0))
+                    Hud.Log("[引擎] " + s);
+            };
+            // 引擎子进程意外退出（非本端主动停止）：清掉当前引擎，交给跟随定时器按冷却重新拉起，
+            // 避免一次异常退出后永久停留在「没有字幕」的状态。
+            w.Exited += () =>
+            {
+                Action recover = () =>
+                {
+                    if (worker != w) return;
+                    Say("[引擎] worker 异常退出，准备重建采集与引擎");
+                    Hud.Log("[引擎] worker 异常退出，准备重建采集与引擎");
+                    try { if (stopEngine != null) stopEngine(); } catch { }
+                };
+                if (hud)
+                {
+                    if (h == null || h.IsDisposed || !h.IsHandleCreated) return;
+                    try { h.BeginInvoke(recover); } catch { }
+                }
+                else recover();
+            };
             w.OnCaption += (src, tr, until, spk, kind, chans, voice, view) =>
             {
                 string zh = tr ?? "", en = src ?? "";
@@ -15360,12 +15542,104 @@ static class Program
                 };
             }
 
-            if (!w.Start()) { Say("worker 启动失败"); lp.Dispose(); return; }
+            bool started = false;
+            try { started = w.Start(); }
+            catch (Exception ex)
+            {
+                Say("worker 启动异常: " + ex.Message);
+                Hud.Log("[引擎] worker 启动异常: " + ex.Message);
+            }
+            if (!started)
+            {
+                Say("worker 启动失败");
+                Hud.Log("[引擎] worker 启动失败");
+                try { w.Stop(); } catch { }
+                try { lp.Dispose(); } catch { }
+                try { if (loop2 != null) loop2.Dispose(); } catch { }
+                loop2 = null;
+                return;
+            }
             loop = lp; worker = w;
-            var pump = loop2 != null
-                ? new Thread(() => w.PumpDual(lp.Queue, loop2.Queue)) { IsBackground = true, Name = "pump" }
+            var baseLoop2 = loop2;
+            var pump = baseLoop2 != null
+                ? new Thread(() => w.PumpDual(lp.Queue, baseLoop2.Queue, () => lp.DeviceLost, () => baseLoop2.DeviceLost)) { IsBackground = true, Name = "pump" }
                 : new Thread(() => w.Pump(lp.Queue)) { IsBackground = true, Name = "pump" };
             pump.Start();
+
+            // 手柄热插拔：官方只在启动时扫一次第二路，手柄晚插/拔出重连会一直停留在单路。
+            // 这里轻量轮询匹配端点，连续确认稳定后走现有 stopEngine/startEngine 重建（仍是一个 worker 交错 2 声道）。
+            if (Style.DualMode != "off")
+            {
+                var baseLoop = lp;
+                var baseWorker = w;
+                bool hadDual = loop2 != null;
+                string mainId = lp.EndpointId;
+                var baseSecond = loop2;          // 本次启动的第二路实例（采集线程失效时据此感知）
+                if (hadDual) hotplugRetry = 0;   // 第二路已连上，复位打开失败重试计数
+                var hot = new Thread(() =>
+                {
+                    const int NeedConfirm = 2;      // 连续 2 次探测到端点才算稳定（约 5 秒）
+                    const int MaxOpenRetry = 3;     // 端点存在但第二路打开失败的重试上限
+                    bool linked = hadDual;          // 当前是否认为第二路已连上（只以 hadDual 为基准，不再按端点存在预置）
+                    int confirm = 0;                // 连续 present 计数
+                    while (loop == baseLoop && worker == baseWorker)
+                    {
+                        Thread.Sleep(2500);
+                        if (loop != baseLoop || worker != baseWorker) return;
+                        bool present;
+                        try { present = Loopback.HasMatchingRenderEndpoint(Style.DualMatch, mainId); }
+                        catch { continue; }
+                        bool lost = linked && baseSecond != null && baseSecond.DeviceLost;
+                        if (!present || lost)
+                        {
+                            // 端点不在或采集线程已因端点失效退出：仅在端点确实拔出时复位重试额度，
+                            // 避免端点仍在但持续打开/失效时绕过 MaxOpenRetry 无限重启 worker
+                            confirm = 0;
+                            if (!present) hotplugRetry = 0;
+                            if (linked)
+                            {
+                                linked = false;
+                                string dmsg = lost ? "[手柄] DualSense 采集已失效，等待重新连接"
+                                                   : "[手柄] DualSense 输出端点已断开，等待重新连接";
+                                Say(dmsg);
+                                Hud.Log(dmsg);
+                            }
+                            if (!present) continue;
+                            // 端点仍在（快速拔插/驱动重启）：往下走确认计数，稳定后重建第二路
+                        }
+                        if (linked) { confirm = 0; continue; }
+                        if (++confirm < NeedConfirm) continue;
+                        if (hotplugRetry >= MaxOpenRetry)
+                        {
+                            // 重试耗尽：保持单路，等拔出复位计数后再试，避免无限重启 worker
+                            confirm = 0;
+                            continue;
+                        }
+                        long nowUs = Worker.NowUs();
+                        if (lastHotplugRestartUs != 0 && nowUs - lastHotplugRestartUs < 10000000L)
+                            continue;   // 跨重启冷却中（10 秒），下个周期再判断
+                        Say("[手柄] 检测到 DualSense 输出端点变化，重建双路采集");
+                        Hud.Log("[手柄] 检测到 DualSense 输出端点变化，重建双路采集");
+                        hotplugRetry++;
+                        lastHotplugRestartUs = nowUs;
+                        Action restart = () =>
+                        {
+                            if (loop != baseLoop || worker != baseWorker) return;
+                            if (stopEngine != null) stopEngine();
+                            if (startEngine != null) startEngine();
+                        };
+                        if (hud)
+                        {
+                            // HUD 模式只在 UI 线程重建；HUD 已销毁/句柄失效或投递失败时放弃本次，不回退后台线程
+                            if (h == null || h.IsDisposed || !h.IsHandleCreated) return;
+                            try { h.BeginInvoke(restart); } catch { return; }
+                        }
+                        else restart();
+                        return;
+                    }
+                }) { IsBackground = true, Name = "dualsense-hotplug" };
+                hot.Start();
+            }
 
             if (Worker.DebugRaw)
             {
@@ -15454,6 +15728,30 @@ static class Program
                 {
                     Thread.Sleep(2000);
                     if (loop != lp2) return;
+                    if (lp2.DeviceLost)
+                    {
+                        long nowUs = Worker.NowUs();
+                        if (lastHotplugRestartUs != 0 && nowUs - lastHotplugRestartUs < 10000000L)
+                            continue;
+                        lastHotplugRestartUs = nowUs;
+                        string lmsg = "[采集] 主输出端点采集已失效（" + lp2.DevName + "），重建采集与引擎";
+                        Say(lmsg);
+                        Hud.Log(lmsg);
+                        var baseWorkerMain = w;
+                        Action restartMain = () =>
+                        {
+                            if (loop != lp2 || worker != baseWorkerMain) return;
+                            if (stopEngine != null) stopEngine();
+                            if (startEngine != null) startEngine();
+                        };
+                        if (hud)
+                        {
+                            if (h == null || h.IsDisposed || !h.IsHandleCreated) return;
+                            try { h.BeginInvoke(restartMain); } catch { return; }
+                        }
+                        else restartMain();
+                        return;
+                    }
                     tick++;
                     // 插件开起来 6 秒后看一次；游戏刚打开时由跟随定时器置位
                     if (tick == 3) { Hud.ProbeReason = "插件启动"; Hud.ProbeRequested = true; }
@@ -15479,7 +15777,7 @@ static class Program
             }
         };
 
-        Action stopEngine = () =>
+        stopEngine = () =>
         {
             try { if (worker != null) worker.Stop(); } catch { }
             try { if (loop != null) loop.Dispose(); } catch { }
