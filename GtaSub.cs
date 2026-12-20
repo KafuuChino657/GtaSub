@@ -284,6 +284,8 @@ class Loopback : IDisposable
     bool downmix;                       // 采集到多声道时由本机先混成单声道
     float[] dmW;                        // 各声道的混音权重（已归一化）
     bool stereoFold;                    // 2 声道端点的杜比/HRTF 适配：左右折叠成单声道
+    public bool FrontPairOnly;          // 仅第二路用：4 声道及以上只取声道 0,1（内置扬声器），丢弃触觉等其余声道
+    bool frontPair;                     // 本次 Open 是否命中 FrontPairOnly（channels >= 4）
     float sfSignR = 1f;                 // 右声道极性（反相时翻成 -1，锁存避免来回跳）
     int sfAntiCnt;                      // 连续判定反相的包数
     // 人声高通（去杜比/Atmos 带来的低频轰鸣），二阶 RBJ，固定 60 Hz
@@ -436,16 +438,18 @@ class Loopback : IDisposable
             // 环绕、高度、低音全是 0 权重，而杜比增强会把对白做成对象音散到左右+环绕+高度上，
             // 于是识别端基本拿不到人声（表现就是"识别不了音频"）。这里自己按全通道权重混成
             // 一路单声道，再送出去：环绕/高度照样参与，视图也从最多 9 个降到 1 个。
-            downmix = Style.Downmix && channels > 2;
+            frontPair = FrontPairOnly && channels >= 4;
+            downmix = Style.Downmix && channels > 2 && !frontPair;
             // 2 声道端点：杜比耳机版（Atmos for Headphones / Sonic）多数机器上回环仍是 2 ch，
             // 人声已经被 HRTF 打散到左右两侧、加了早期反射、左右还带相位差，原样交给识别端同样"听不清"。
             // 所以 2 ch 也要折叠成单声道：同相相加、反相翻极性、只有一侧有声时把那一侧提起来。
             stereoFold = Style.Downmix && Style.StereoFold && channels == 2;
-            if (downmix || stereoFold)
+            if (frontPair || downmix || stereoFold)
             {
                 outCh = 1;
                 ChannelMask = 4;
-                if (downmix) dmW = DownmixWeights(channels);
+                if (frontPair) dmW = null;
+                else if (downmix) dmW = DownmixWeights(channels);
                 else { dmW = new float[] { 0.5f, 0.5f }; sfSignR = 1f; sfAntiCnt = 0; }
                 voiceHp = Style.VoiceHp;   // 默认关：见 Style.VoiceHp 注释
                 if (voiceHp)
@@ -510,10 +514,11 @@ class Loopback : IDisposable
             try { devId = null; dev.GetId(out devId); } catch { devId = null; }
             FmtDesc = string.Format("{0} ch, {1} Hz, {2} bit", channels, srcRate, fmt.wBitsPerSample);
             LastLoudUs = Worker.NowUs();
-            info = string.Format("{0} ch, {1} Hz, {2} bit{3}{4}{5}", channels, srcRate, fmt.wBitsPerSample,
+            info = string.Format("{0} ch, {1} Hz, {2} bit{3}{4}{5}{6}", channels, srcRate, fmt.wBitsPerSample,
                                  srcRate > OutRate + 1000 ? "，抗混叠 6.8k" : "",
                                  downmix ? "，已按声道能量自适应下混成单声道" : "",
-                                 stereoFold ? "，左右已折叠成单声道（杜比/HRTF 适配）" : "");
+                                 stereoFold ? "，左右已折叠成单声道（杜比/HRTF 适配）" : "",
+                                 frontPair ? "，仅取声道 0,1（丢弃其余声道）" : "");
             return true;
         }
         catch (Exception ex)
@@ -733,10 +738,25 @@ class Loopback : IDisposable
 
                 // 记一下这一包有多响：看门狗靠它区分"没采到数据"和"采到了但是静音"
                 float pk = 0f;
-                for (int i = 0; i < n; i++)
+                if (frontPair)
                 {
-                    float a = scratch[i] < 0 ? -scratch[i] : scratch[i];
-                    if (a > pk) pk = a;
+                    // 只统计声道 0,1；2,3 等触觉/其余声道不参与
+                    for (int f2 = 0; f2 < frames; f2++)
+                    {
+                        float a0 = scratch[f2 * inCh], a1 = scratch[f2 * inCh + 1];
+                        if (a0 < 0) a0 = -a0;
+                        if (a1 < 0) a1 = -a1;
+                        if (a0 > pk) pk = a0;
+                        if (a1 > pk) pk = a1;
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < n; i++)
+                    {
+                        float a = scratch[i] < 0 ? -scratch[i] : scratch[i];
+                        if (a > pk) pk = a;
+                    }
                 }
                 Peak = pk;
                 if (pk > 0.002f) LastLoudUs = Worker.NowUs();
@@ -864,7 +884,32 @@ class Loopback : IDisposable
                 for (int f = 0; f < frames; f++)
                 {
                     int b = f * inCh;
-                    if (downmix)
+                    if (frontPair)
+                    {
+                        // 手柄扬声器第二路：只平均内置扬声器声道 0,1，2,3 等触觉声道完全不参与
+                        double x = (scratch[b] + scratch[b + 1]) * 0.5;
+                        if (x > 0.95) x = 0.95 + 0.05 * Math.Tanh((x - 0.95) * 20);
+                        else if (x < -0.95) x = -0.95 - 0.05 * Math.Tanh((-x - 0.95) * 20);
+                        if (voiceHp)
+                        {
+                            double y = hpB0 * x + hpX1;
+                            hpX1 = hpB1 * x - hpA1 * y + hpX2;
+                            hpX2 = hpB2 * x - hpA2 * y;
+                            x = y;
+                        }
+                        if (antialias)
+                        {
+                            for (int k = 0; k < 3; k++)
+                            {
+                                double y = lb0[k] * x + fs1[k];
+                                fs1[k] = lb1[k] * x - la1[k] * y + fs2[k];
+                                fs2[k] = lb2[k] * x - la2[k] * y;
+                                x = y;
+                            }
+                        }
+                        pending.Add((float)x);
+                    }
+                    else if (downmix)
                     {
                         // 多声道先按权重混成一路：中置为主，左右次之，侧/后环绕也留能量，
                         // 低音声道不含人声直接 0。混完再走低通，只占一路滤波器状态
@@ -15120,6 +15165,7 @@ static class Program
             if (Style.DualMode != "off")
             {
                 var lp2 = new Loopback();
+                lp2.FrontPairOnly = true;   // 4 声道及以上仅取声道 0,1（内置扬声器），丢弃 2,3 等触觉声道
                 string info2;
                 if (lp2.StartByKeyword(Style.DualMatch, out info2, lp.EndpointId))
                 {
