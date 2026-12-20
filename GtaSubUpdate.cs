@@ -28,7 +28,11 @@ using System.Windows.Forms;
 static class Upd
 {
     // 你的域名上的清单地址，例如 https://abc.com/gtasub/latest.json；ini 的 update_url 优先
+    #if NATIVE_BUILD
+    public const string DefaultFeed = "https://gallery.439999.asia/gtasub/native/latest.json";
+#else
     public const string DefaultFeed = "https://gallery.439999.asia/gtasub/latest.json";
+#endif
 
     public static string FeedUrl = "";
     public static bool AutoCheck = true;
@@ -84,7 +88,11 @@ static class Upd
                 if (!string.IsNullOrEmpty(p)) return p;
             }
             catch { }
+            #if NATIVE_BUILD
+            return Path.Combine(Dir, "GtaSubNative.exe");
+#else
             return Path.Combine(Dir, "GtaSub.exe");
+#endif
         }
     }
 
