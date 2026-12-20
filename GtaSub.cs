@@ -14805,7 +14805,19 @@ static class Program
         // 快捷方式模式：插件自己先站稳（HUD / 采集 / 跟随都要一两秒），再把启动器拉起来
         if (!string.IsNullOrEmpty(launchTarget)) KickLauncher(launchTarget, launchArgs, 2200);
         if (hud) LogPath = Path.Combine(dir, "gtasub.log");
-        if (LogPath != null) { try { File.WriteAllText(LogPath, "=== GtaSub " + DateTime.Now + " ===" + Environment.NewLine, Encoding.UTF8); } catch { } }
+        if (LogPath != null)
+        {
+            try
+            {
+                if (File.Exists(LogPath))
+                {
+                    string prev = Path.Combine(Path.GetDirectoryName(LogPath), "gtasub.prev.log");
+                    try { File.Copy(LogPath, prev, true); } catch { }
+                }
+                File.WriteAllText(LogPath, "=== GtaSub " + DateTime.Now + " ===" + Environment.NewLine, Encoding.UTF8);
+            }
+            catch { }
+        }
         var ini = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         string iniSrc = iniPath;
         if (!File.Exists(iniSrc))
@@ -15240,7 +15252,9 @@ static class Program
             string info;
             if (!lp.Start(out info))
             {
-                Say("回环采集启动失败: " + info);
+                string msg = "回环采集启动失败: " + info;
+                Say(msg);
+                Hud.Log("[采集] " + msg);
                 return;
             }
             Say("  采集 : WASAPI 回环 " + info);
@@ -15288,7 +15302,16 @@ static class Program
                 w.AudioChannels = lp.Channels;
                 w.AudioMask = lp.ChannelMask;
             }
-            w.OnStatus += s => Say("[引擎] " + s);
+            w.OnStatus += s =>
+            {
+                Say("[引擎] " + s);
+                if (s != null && (s.IndexOf("退出", StringComparison.Ordinal) >= 0
+                    || s.IndexOf("失败", StringComparison.Ordinal) >= 0
+                    || s.IndexOf("错误", StringComparison.Ordinal) >= 0
+                    || s.IndexOf("stderr:", StringComparison.Ordinal) >= 0
+                    || s.IndexOf("积压", StringComparison.Ordinal) >= 0))
+                    Hud.Log("[引擎] " + s);
+            };
             // 引擎子进程意外退出（非本端主动停止）：清掉当前引擎，交给跟随定时器按冷却重新拉起，
             // 避免一次异常退出后永久停留在「没有字幕」的状态。
             w.Exited += () =>
@@ -15297,6 +15320,7 @@ static class Program
                 {
                     if (worker != w) return;
                     Say("[引擎] worker 异常退出，准备重建采集与引擎");
+                    Hud.Log("[引擎] worker 异常退出，准备重建采集与引擎");
                     try { if (stopEngine != null) stopEngine(); } catch { }
                 };
                 if (hud)
@@ -15523,10 +15547,12 @@ static class Program
             catch (Exception ex)
             {
                 Say("worker 启动异常: " + ex.Message);
+                Hud.Log("[引擎] worker 启动异常: " + ex.Message);
             }
             if (!started)
             {
                 Say("worker 启动失败");
+                Hud.Log("[引擎] worker 启动失败");
                 try { w.Stop(); } catch { }
                 try { lp.Dispose(); } catch { }
                 try { if (loop2 != null) loop2.Dispose(); } catch { }
@@ -15576,6 +15602,7 @@ static class Program
                                 string dmsg = lost ? "[手柄] DualSense 采集已失效，等待重新连接"
                                                    : "[手柄] DualSense 输出端点已断开，等待重新连接";
                                 Say(dmsg);
+                                Hud.Log(dmsg);
                             }
                             if (!present) continue;
                             // 端点仍在（快速拔插/驱动重启）：往下走确认计数，稳定后重建第二路
@@ -15592,6 +15619,7 @@ static class Program
                         if (lastHotplugRestartUs != 0 && nowUs - lastHotplugRestartUs < 10000000L)
                             continue;   // 跨重启冷却中（10 秒），下个周期再判断
                         Say("[手柄] 检测到 DualSense 输出端点变化，重建双路采集");
+                        Hud.Log("[手柄] 检测到 DualSense 输出端点变化，重建双路采集");
                         hotplugRetry++;
                         lastHotplugRestartUs = nowUs;
                         Action restart = () =>
@@ -15708,6 +15736,7 @@ static class Program
                         lastHotplugRestartUs = nowUs;
                         string lmsg = "[采集] 主输出端点采集已失效（" + lp2.DevName + "），重建采集与引擎";
                         Say(lmsg);
+                        Hud.Log(lmsg);
                         var baseWorkerMain = w;
                         Action restartMain = () =>
                         {
