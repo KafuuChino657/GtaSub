@@ -6416,8 +6416,9 @@ class Hud : Form
         float k = unit;
         int px = Math.Max(11, (int)Math.Round(Math.Max(11, Math.Min(48, Style.PoliceExtraSize)) * k));
         int pxSrc = Math.Max(9, (int)Math.Round(Style.EnPxFor(Style.EnPoliceExtra, px, 0.68f)));
-        // 有英文行时上下留 10*unit；只显示中文时收紧到 4*unit，两行叠起来更贴
-        float pad = (source.Length > 0 ? 10f : 4f) * unit, gapLine = 1 * unit;
+        // 有英文行时留出舒适上下间距，同时确保描边与投影不被裁剪
+        float pad = Math.Max((source.Length > 0 ? 10f : 6f) * unit, CrispOutlinePad(px, Style.OutPolice));
+        float gapLine = Math.Max(4f * unit, px * 0.16f);
         // 英文行最多占 82% 屏宽，超了就压字号（最低压到中文的 55%），压不下才跑马灯
         float pxSrcFit = Style.MusicEnScroll ? pxSrc
             : EnFitPx(source, pxSrc, Math.Max(240f, designW * 0.82f - pad * 2), Math.Min(pxSrc, Math.Max(11f, pxSrc * 0.55f)));
@@ -6426,7 +6427,7 @@ class Hud : Form
 
         using (var gm = Graphics.FromHwnd(IntPtr.Zero))
         // 长句跟主条一样自动缩字号（FitSize），否则车道上会看着比主条大一圈
-        using (var f1 = new Font("Microsoft YaHei UI", (float)Math.Round(FitSize(gm, primary, px)), FontStyle.Regular, GraphicsUnit.Pixel))
+        using (var f1 = MakeZhFont((float)Math.Round(FitSize(gm, primary, px)), FontStyle.Bold))
         using (var f2 = EnFace(pxSrcFit))
         {
             var tgn = StringFormat.GenericTypographic;
@@ -6439,8 +6440,6 @@ class Hud : Form
             float w2b = w2;   // 英文行自己居中，不再跟着冒号缩进
             float h1 = f1.GetHeight(gm), h2 = f2.GetHeight(gm);
             float maxW = designW * 0.82f;
-            // 宽度基线是 16:9 安全区宽度的 82%（超宽屏不再按整屏 5120 算，否则会横跨三块屏）。
-            // 文字在框里按「左对齐 / 居中 / 右对齐」摆；长到 82% 放不下时才最多撑到 96% 安全区。
             float need = Math.Max(lineW, w2) * 1.06f + pad * 2;
             wi = (int)Math.Ceiling(Math.Min(designW * 0.96f, Math.Max(maxW, need))) + 1;
             hi = (int)Math.Ceiling(h1 + (source.Length > 0 ? gapLine + h2 : 0f) + pad * 2) + 1;
@@ -6453,70 +6452,42 @@ class Hud : Form
                 using (var g = Graphics.FromImage(bmp))
                 {
                     g.Clear(Color.Transparent);
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+                    SetupQuality(g);
                     var sf = (StringFormat)StringFormat.GenericTypographic.Clone();
                     sf.Alignment = StringAlignment.Near;
                     sf.LineAlignment = StringAlignment.Near;
                     sf.FormatFlags |= StringFormatFlags.NoWrap;
-                    // 没有牌匾底色可依靠，先描一层黑影，浅色场景下也读得清
-                    using (var sh = new SolidBrush(Color.FromArgb(150, 0, 0, 0)))
-                    using (var tb = new SolidBrush(Style.PoliceExtraColor))
-                    using (var eb = new SolidBrush(Style.EnFade(EnInk(Style.EnCol(Style.EnColorExtra, Style.PoliceExtraColor)), Style.EnAlphaExtra)))
-                    using (var tagB = new SolidBrush(Style.SpeakerColor))
+                    Color enCol = Style.EnFade(EnInk(Style.EnCol(Style.EnColorExtra, Style.PoliceExtraColor)),
+                        Math.Max(0, Math.Min(100, (int)Math.Round(Style.EnAlphaExtra * 0.88f))));
+                    Color outCol = Color.FromArgb(170, 10, 12, 16);
                     {
-                        float sy = pad + Math.Max(1f, 2 * unit);
                         float off = Math.Min(tickerOff, tickerOverflow);
                         float offSrc = Math.Min(tickerOff, tickerOverflowSrc);
-                        // 前缀 + 正文当成一整行；对齐只看「左对齐 / 居中 / 右对齐」，框本身不动
                         float lineBox = Math.Min(inner, lineW);
                         float bx = Style.PoliceExtraSide == "left" ? pad
                                  : (Style.PoliceExtraSide == "right" ? pad + inner - lineBox
                                                                     : pad + Math.Max(0f, (inner - lineBox) / 2f));
-                        // 英文行：左/右跟着中文那一行贴同一边，居中就跟中文中心同一条竖线
                         float bxSrc = Style.PoliceExtraSide == "left" ? pad
                                     : (Style.PoliceExtraSide == "right" ? pad + inner - Math.Min(inner, w2)
                                                                        : bx + (lineW - w2) * 0.5f);
                         if (bxSrc + w2 > pad + inner) bxSrc = pad + inner - w2;
                         if (bxSrc < pad) bxSrc = pad;
-                        // 英文行的 y 只算一次，黑影和填充必须同值
-                        float enY = pad + h1 + gapLine - h2 * 0.14f;
-                        // 不滚动时别按 inner 裁：中文整行可能刚好比 inner 宽一两像素，
-                        // 末尾那个「。」会被切掉一半
+                        float enY = pad + h1 + gapLine;
                         float clipW = (tickerOverflow > 0.5f || tickerOverflowSrc > 0.5f)
-                            ? inner : Math.Max(inner, Math.Max(lineW, w2b) + 8f);
+                            ? inner : Math.Max(inner, Math.Max(lineW, w2b) + pad);
                         var st = g.Save();
-                        g.SetClip(new RectangleF(pad, 0, clipW, hi));
-                        // 描边按「警用描边」这个值走圆周，0 = 不描（原来只是整体偏下 2px 的一层影子）
+                        float clipPad = (tickerOverflow > 0.5f || tickerOverflowSrc > 0.5f) ? 0f : pad * 0.6f;
+                        g.SetClip(new RectangleF(Math.Max(0f, pad - clipPad), 0, clipW + clipPad * 2f, hi));
                         float pRing = Math.Max(0f, Style.OutPolice);
-                        int pRingN = pRing < 1.5f ? 8 : (pRing < 3f ? 12 : 20);
-                        for (int ri = 0; ri < (pRing <= 0f ? 0 : pRingN); ri++)
-                        {
-                            double ra = Math.PI * 2 * ri / pRingN;
-                            float ox = (float)(Math.Cos(ra) * pRing);
-                            float oy = (float)(Math.Sin(ra) * pRing);
-                            if (tag.Length > 0)
-                                g.DrawString(tag, f1, sh, new RectangleF(bx - off + ox, pad + oy, Math.Max(inner, lineW) + 6, h1 * 2.2f), sf);
-                            g.DrawString(primary, f1, sh, new RectangleF(bx - off + tagW + ox, pad + oy, Math.Max(inner, lineW) + 6, h1 * 2.2f), sf);
-                        }
-                        // 英文行有自己的描边值：填 -1 才跟中文一样粗
                         float pRingEn = Math.Max(0f, Style.EnRing(Style.EnOutExtra, Style.OutPolice));
-                        int pRingEnN = pRingEn < 1.5f ? 8 : (pRingEn < 3f ? 12 : 20);
-                        for (int ri = 0; ri < (pRingEn <= 0f ? 0 : pRingEnN); ri++)
-                        {
-                            double ra = Math.PI * 2 * ri / pRingEnN;
-                            float ox = (float)(Math.Cos(ra) * pRingEn);
-                            float oy = (float)(Math.Sin(ra) * pRingEn);
-                            if (source.Length > 0)
-                                g.DrawString(source, f2, sh, new RectangleF(bxSrc - offSrc + ox, enY + oy, Math.Max(inner, w2b) + 6, h2 * 2.2f), sf);
-                        }
                         if (tag.Length > 0)
-                            g.DrawString(tag, f1, tagB, new RectangleF(bx - off, pad, Math.Max(inner, lineW) + 6, h1 * 2.2f), sf);
-                        g.DrawString(primary, f1, tb, new RectangleF(bx - off + tagW, pad, Math.Max(inner, lineW) + 6, h1 * 2.2f), sf);
+                            DrawCrispText(g, tag, f1, new RectangleF(bx - off, pad, Math.Max(inner, lineW) + 8, h1 * 2.2f), sf, Style.SpeakerColor, pRing, outCol, -1f, 0.44f);
+                        DrawCrispText(g, primary, f1, new RectangleF(bx - off + tagW, pad, Math.Max(inner, lineW) + 8, h1 * 2.2f), sf, Style.PoliceExtraColor, pRing, outCol, -1f, 0.44f);
                         if (source.Length > 0)
-                            g.DrawString(source, f2, eb, new RectangleF(bxSrc - offSrc, enY, Math.Max(inner, w2b) + 6, h2 * 2.2f), sf);
+                            DrawCrispText(g, source, f2, new RectangleF(bxSrc - offSrc, enY, Math.Max(inner, w2b) + 8, h2 * 2.2f), sf, enCol, pRingEn, Color.FromArgb(170, 10, 12, 16), -1f, 0.36f);
                         g.Restore(st);
                     }
+                    sf.Dispose();
                 }
                 Premultiply(bmp);
 
@@ -6580,13 +6551,14 @@ class Hud : Form
         float k = unit;
         int px = Math.Max(11, (int)Math.Round(Math.Max(8, Style.SubSize) * k));
         int pxSrc = Math.Max(9, (int)Math.Round(Style.EnPxFor(Style.EnLane, px, 0.68f)));
-        // 有英文行时上下留 10*unit；只显示中文时收紧到 4*unit，两行叠起来更贴
-        float pad = (source.Length > 0 ? 10f : 4f) * unit, gapLine = 1 * unit;
+        // 有英文行时留出舒适上下间距，同时确保圆角描边与投影不被裁剪
+        float pad = Math.Max((source.Length > 0 ? 10f : 6f) * unit, CrispOutlinePad(px, Style.OutNpc));
+        float gapLine = Math.Max(4f * unit, px * 0.16f);
         // 先按中文那行定块宽：英文过长（自己就超过 82% 屏宽）时，条不再被英文撑宽，
         // 滚动窗口就取中文那一行的宽度，英文在这个宽度里滚。
         int wiPre; float innerPre; bool enTooLong;
         using (var gmp = Graphics.FromHwnd(IntPtr.Zero))
-        using (var f1p = new Font("Microsoft YaHei UI", (float)Math.Round(FitSize(gmp, primary, px)), FontStyle.Regular, GraphicsUnit.Pixel))
+        using (var f1p = MakeZhFont((float)Math.Round(FitSize(gmp, primary, px)), FontStyle.Bold))
         using (var f2p = EnFace(pxSrc))
         {
             var tgp = StringFormat.GenericTypographic;
@@ -6596,36 +6568,32 @@ class Hud : Form
             float lineWp = tagWp + w1p;
             float w2p = source.Length > 0 ? gmp.MeasureString(source, f2p, PointF.Empty, tgp).Width : 0f;
             float maxWp = designW * 0.82f;
-            // 条宽只按中文那行算（最多占 16:9 安全区宽度的 82%，超宽屏不按整块 32:9 铺开）；英文比这个窗口宽就算过长，滚
             float wiZh = (int)Math.Ceiling(Math.Min(maxWp, Math.Max(160 * unit, lineWp * 1.08f + pad * 2))) + 1;
             float innerZh = Math.Max(24f, wiZh - 1 - pad * 2);
             enTooLong = w2p > Math.Max(innerZh * 1.6f, innerZh + 2f);
             wiPre = (int)Math.Round(wiZh);
             innerPre = innerZh;
         }
-        // 明显过长（> 中文窗口 1.6 倍）才保字号滚动；否则压一点字号塞进中文窗口
         float pxFitZh = EnFitPx(source, pxSrc, innerPre, Math.Min(pxSrc, Math.Max(11f, pxSrc * 0.55f)));
         float pxSrcFit = enTooLong ? (Style.MusicEnScroll ? pxSrc : pxFitZh) : pxFitZh;
         int wi, hi;
         float inner;
 
         using (var gm = Graphics.FromHwnd(IntPtr.Zero))
-        // 长句跟主条一样自动缩字号（FitSize），否则车道上会看着比主条大一圈
-        using (var f1 = new Font("Microsoft YaHei UI", (float)Math.Round(FitSize(gm, primary, px)), FontStyle.Regular, GraphicsUnit.Pixel))
+        using (var f1 = MakeZhFont((float)Math.Round(FitSize(gm, primary, px)), FontStyle.Bold))
         using (var f2 = EnFace(pxSrcFit))
         {
             var tgn = StringFormat.GenericTypographic;
-            // 跟主字幕条一样带说话人前缀（「路人：」「路人 A：」），前缀用粉色/暖黄，正文白色
             string tag = NpcPrefix(speaker);
             float tagW = tag.Length > 0 ? gm.MeasureString(tag, f1, PointF.Empty, tgn).Width : 0f;
             float w1 = primary.Length > 0 ? gm.MeasureString(primary, f1, PointF.Empty, tgn).Width : 0f;
             float w2 = source.Length > 0 ? gm.MeasureString(source, f2, PointF.Empty, tgn).Width : 0f;
             float lineW = tagW + w1;
-            float w2b = w2;   // 英文行自己居中，不再跟着冒号缩进
+            float w2b = w2;
             float h1 = f1.GetHeight(gm), h2 = f2.GetHeight(gm);
-            wi = wiPre;                      // 条宽由中文那行（或英文没超长时的整块）决定
+            wi = wiPre;
             hi = (int)Math.Ceiling(h1 + (source.Length > 0 ? gapLine + h2 : 0f) + pad * 2) + 1;
-            inner = innerPre;                // 英文的滚动窗口 = 中文那行的宽度
+            inner = innerPre;
             tickerOverflow = Math.Max(0f, lineW - inner);
             tickerOverflowSrc = Math.Max(0f, w2b - inner);
 
@@ -6634,82 +6602,47 @@ class Hud : Form
                 using (var g = Graphics.FromImage(bmp))
                 {
                     g.Clear(Color.Transparent);
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
-                    // 贴左排：前缀 + 正文在同一行里顺序画，整块宽度就是文字宽度，看起来仍然居中
+                    SetupQuality(g);
                     var sf = (StringFormat)StringFormat.GenericTypographic.Clone();
                     sf.Alignment = StringAlignment.Near;
                     sf.LineAlignment = StringAlignment.Near;
                     sf.FormatFlags |= StringFormatFlags.NoWrap;
-                    // 主字幕条没有底色，靠一层黑影保证浅色场景也读得清
-                    using (var sh = new SolidBrush(Color.FromArgb(150, 0, 0, 0)))
-                    using (var tb = new SolidBrush(Style.SubColor))
-                    using (var eb = new SolidBrush(Style.EnFade(EnInk(Style.EnCol(Style.EnColorLane, Style.SubColor)), Style.EnAlphaLane)))
-                    using (var tagB = new SolidBrush(IsNpcSpeaker(speaker) ? npcTag : Style.SpeakerColor))
+                    Color tagCol = IsNpcSpeaker(speaker) ? npcTag : Style.SpeakerColor;
+                    Color enCol = Style.EnFade(EnInk(Style.EnCol(Style.EnColorLane, Style.SubColor)),
+                        Math.Max(0, Math.Min(100, (int)Math.Round(Style.EnAlphaLane * 0.88f))));
+                    Color outCol = Color.FromArgb(170, 10, 12, 16);
                     {
-                        float sy = pad + Math.Max(1f, 2 * unit);
                         float off = Math.Min(tickerOff, tickerOverflow);
                         float offSrc = Math.Min(tickerOff, tickerOverflowSrc);
-                        // 中英两行共用同一套对齐基准：左对齐都从 pad 起，右对齐都贴 pad+inner，
-                        // 居中则共用窗口中心。
-                        // 以前中文永远在窗口里居中（条宽按 lineW*1.08 算，等于自己往右挪了 4% 行宽），
-                        // 英文却是按中文块中心居中、超长时又被夹到 pad 贴左，于是「左对齐」下
-                        // 两行左端差着一截，玩家看到的就是上下两条字幕横向错开。
                         string laneAlign = AlignOf(LaneKey);
                         float x1;
                         if (tickerOverflow > 0.5f) x1 = pad - off;
                         else if (laneAlign == "right") x1 = pad + inner - lineW;
                         else if (laneAlign == "left") x1 = pad;
                         else x1 = pad + Math.Max(0f, inner - lineW) * 0.5f;
-                        float boxW = Math.Max(inner, lineW) + 6;
-                        // 英文行可以单独设对齐：默认跟随中文那条（follow），设成 left/center/right
-                        // 就在同一个窗口（inner）里按自己的基准摆，中文怎么摆都不牵动它。
+                        float boxW = Math.Max(inner, lineW) + 8;
                         string enAlign = EnAlignOf(laneAlign);
                         float srcX = enAlign == "right" ? pad + inner - Math.Min(inner, w2)
                                    : (enAlign == "left" ? pad : pad + Math.Max(0f, inner - w2) * 0.5f);
                         if (srcX + w2 > pad + inner) srcX = pad + inner - Math.Min(inner, w2);
                         if (srcX < pad) srcX = pad;
-                        // 英文行的 y 只算一次，黑影和填充必须用同一个值（错开就会看着像加了阴影）
-                        float enY = pad + h1 + gapLine - h2 * 0.14f;
-                        inkCutY = pad + h1 + gapLine * 0.5f;   // 下面按墨迹重摆时，中文/英文各算各的
-                        // 不滚动时别按 inner 裁：中文整行可能刚好比 inner 宽一两像素，
-                        // 末尾那个「。」会被切掉一半
+                        float enY = pad + h1 + gapLine;
+                        inkCutY = pad + h1 + gapLine * 0.5f;
                         float clipW = (tickerOverflow > 0.5f || tickerOverflowSrc > 0.5f)
-                            ? inner : Math.Max(inner, Math.Max(lineW, w2b) + 8f);
+                            ? inner : Math.Max(inner, Math.Max(lineW, w2b) + pad);
                         var st = g.Save();
-                        g.SetClip(new RectangleF(pad, 0, clipW, hi));
-                        // 黑影按「路人描边」这个值往四周描一圈（0 就不描）
+                        float clipPad = (tickerOverflow > 0.5f || tickerOverflowSrc > 0.5f) ? 0f : pad * 0.6f;
+                        g.SetClip(new RectangleF(Math.Max(0f, pad - clipPad), 0, clipW + clipPad * 2f, hi));
                         float ring = Math.Max(0f, Style.OutNpc);
-                        int ringN = ring < 1.5f ? 8 : (ring < 3f ? 12 : 20);
-                        for (int ri = 0; ri < (ring <= 0f ? 0 : ringN); ri++)
-                        {
-                            double ra = Math.PI * 2 * ri / ringN;
-                            float ox = (float)(Math.Cos(ra) * ring);
-                            float oy = (float)(Math.Sin(ra) * ring);
-                            if (tag.Length > 0)
-                                g.DrawString(tag, f1, sh, new RectangleF(x1 + ox, pad + oy, boxW, h1 * 2.2f), sf);
-                            g.DrawString(primary, f1, sh, new RectangleF(x1 + tagW + ox, pad + oy, boxW, h1 * 2.2f), sf);
-                        }
-                        // 英文行有自己的描边值：填 -1 才跟中文一样粗
                         float ringEn = Math.Max(0f, Style.EnRing(Style.EnOutLane, Style.OutNpc));
-                        int ringEnN = ringEn < 1.5f ? 8 : (ringEn < 3f ? 12 : 20);
-                        for (int ri = 0; ri < (ringEn <= 0f ? 0 : ringEnN); ri++)
-                        {
-                            double ra = Math.PI * 2 * ri / ringEnN;
-                            float ox = (float)(Math.Cos(ra) * ringEn);
-                            float oy = (float)(Math.Sin(ra) * ringEn);
-                            if (source.Length > 0)
-                                g.DrawString(source, f2, sh, new RectangleF(srcX - offSrc + ox, enY + oy,
-                                    Math.Max(inner, w2b) + 6, h2 * 2.2f), sf);
-                        }
                         if (tag.Length > 0)
-                            g.DrawString(tag, f1, tagB, new RectangleF(x1, pad, boxW, h1 * 2.2f), sf);
-                        g.DrawString(primary, f1, tb, new RectangleF(x1 + tagW, pad, boxW, h1 * 2.2f), sf);
+                            DrawCrispText(g, tag, f1, new RectangleF(x1, pad, boxW, h1 * 2.2f), sf, tagCol, ring, outCol, -1f, 0.44f);
+                        DrawCrispText(g, primary, f1, new RectangleF(x1 + tagW, pad, boxW, h1 * 2.2f), sf, Style.SubColor, ring, outCol, -1f, 0.44f);
                         if (source.Length > 0)
-                            g.DrawString(source, f2, eb, new RectangleF(srcX - offSrc, enY,
-                                Math.Max(inner, w2b) + 6, h2 * 2.2f), sf);
+                            DrawCrispText(g, source, f2, new RectangleF(srcX - offSrc, enY, Math.Max(inner, w2b) + 8, h2 * 2.2f), sf, enCol, ringEn, Color.FromArgb(170, 10, 12, 16), -1f, 0.36f);
                         g.Restore(st);
                     }
+                    sf.Dispose();
                 }
                 Premultiply(bmp);
                 // 按可见墨迹重整左右留白：MeasureString 的量宽里带着行尾 advance 和全角标点
@@ -8034,16 +7967,109 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
         {
             var rect1 = RectangleF.Empty;
             var rect2 = RectangleF.Empty;
+            if (!subD2D)
+            {
+                using (var go = Graphics.FromImage(outbmp))
+                {
+                    go.Clear(Color.Transparent);
+                    SetupQuality(go);
+                    string en2 = Style.HideEn ? "" : line2;
+                    if (visibleOn && (line1.Length > 0 || en2.Length > 0))
+                    {
+                        float mainRing = IsPolice ? Style.OutPolice : Style.OutRadio;
+                        Color mainOutline = Color.FromArgb(170, 10, 12, 16);
+                        Color enBase = EnInk(Style.EnCol(Style.EnColorRadio, Style.SubColor));
+                        Color enCol = Style.EnFade(enBase, Math.Max(0, Math.Min(100, (int)Math.Round(Style.EnAlphaRadio * 0.88f))));
+                        using (var sfL = (StringFormat)StringFormat.GenericTypographic.Clone())
+                        using (var f1 = MakeZhFont((float)Math.Round(FitSize(go, line1, fontSize)), FontStyle.Bold))
+                        using (var f2 = EnFace(Style.MusicEnScroll
+                                ? Math.Max(9f, (float)Style.EnPxFrom(fontSize))
+                                : EnFitPx(en2, Math.Max(9f, (float)Style.EnPxFrom(fontSize)), Math.Max(400f, w - 16f), Math.Min(Math.Max(9f, (float)Style.EnPxFrom(fontSize)), Math.Max(11f, fontSize * 0.38f)))))
+                        {
+                            sfL.Alignment = StringAlignment.Near;
+                            sfL.LineAlignment = StringAlignment.Center;
+                            sfL.FormatFlags |= StringFormatFlags.NoWrap;
+                            float h1 = f1.GetHeight(go);
+                            float h2 = f2.GetHeight(go);
+                            float gap = Math.Max(4f * scale, fontSize * 0.16f);
+                            float totalH = 0;
+                            if (line1.Length > 0) totalH += h1;
+                            if (en2.Length > 0) totalH += h2 + (line1.Length > 0 ? gap : 0f);
+                            float y = (h - totalH) / 2f;
+                            string tag = TagText(speaker, Style.SpeakerModeMain);
+                            bool sideL = Style.SubSide == "left";
+                            bool sideR = Style.SubSide == "right";
+                            float sidePad = 32f * scale;
+                            var tgn = StringFormat.GenericTypographic;
+                            if (line1.Length > 0)
+                            {
+                                if (tag.Length > 0)
+                                {
+                                    float tagInk = go.MeasureString(tag, f1, PointF.Empty, tgn).Width;
+                                    float txtInk = go.MeasureString(line1, f1, PointF.Empty, tgn).Width;
+                                    float total = tagInk + txtInk;
+                                    float x0 = sideL ? sidePad : (sideR ? w - sidePad - total : (w - total) / 2f);
+                                    if (x0 < 8) x0 = 8;
+                                    var rTag = new RectangleF(x0, y, w - x0, h1);
+                                    var rTxt = new RectangleF(x0 + tagInk, y, w - x0 - tagInk, h1);
+                                    var tagColor = IsNpcSpeaker(speaker) ? npcTag : Style.SpeakerColor;
+                                    DrawCrispText(go, tag, f1, rTag, sfL, tagColor, mainRing, mainOutline, -1f, 0.44f);
+                                    DrawCrispText(go, line1, f1, rTxt, sfL, Style.SubColor, mainRing, mainOutline, -1f, 0.44f);
+                                    rect1 = new RectangleF(x0, y, total, h1);
+                                }
+                                else
+                                {
+                                    float ink = go.MeasureString(line1, f1, PointF.Empty, tgn).Width;
+                                    float bx = sideL ? sidePad : (sideR ? w - sidePad - ink : (w - ink) / 2f);
+                                    if (bx < 8) bx = 8;
+                                    rect1 = new RectangleF(bx, y, ink, h1);
+                                    DrawCrispText(go, line1, f1, new RectangleF(bx, y, w - bx, h1), sfL, Style.SubColor, mainRing, mainOutline, -1f, 0.44f);
+                                }
+                                y += h1;
+                            }
+                            if (en2.Length > 0)
+                            {
+                                float ink2 = go.MeasureString(en2, f2, PointF.Empty, tgn).Width;
+                                float kickE = 8f * Style.UnitFor(LaneKey);
+                                float enPad = 8f;
+                                float avail2 = Math.Max(20f, w - enPad * 2);
+                                float over2 = Math.Max(0f, ink2 - avail2);
+                                if (over2 > 0f && over2 <= kickE)
+                                {
+                                    enPad = 2f;
+                                    avail2 = Math.Max(20f, w - enPad * 2);
+                                    over2 = Math.Max(0f, ink2 - avail2);
+                                }
+                                if (Style.MusicEnScroll) tickerOverflowSrc = over2;
+                                if (over2 <= kickE) tickerOff = 0f;
+                                float offE = over2 > kickE ? Math.Min(tickerOff, over2) : 0f;
+                                float bx2;
+                                if (over2 > 0.5f) bx2 = enPad;
+                                else if (sideL || sideR) bx2 = sideL ? sidePad : w - sidePad - ink2;
+                                else bx2 = (w - ink2) / 2f;
+                                if (bx2 < 8) bx2 = 8;
+                                if (over2 <= 0.5f && bx2 + ink2 > w - 4) bx2 = Math.Max(8f, w - 4 - ink2);
+                                float enY = line1.Length > 0 ? y + gap : y;
+                                rect2 = over2 > 0.5f ? new RectangleF(enPad, enY, avail2, h2) : new RectangleF(bx2, enY, ink2, h2);
+                                var draw2 = new RectangleF(bx2 - offE, enY, Math.Max(avail2, ink2) + 6, h2);
+                                float ringEn = Style.EnRing(Style.EnOutRadio, mainRing);
+                                var stE = go.Save();
+                                if (over2 > 0.5f) go.SetClip(new RectangleF(enPad, 0, avail2, h));
+                                DrawCrispText(go, en2, f2, draw2, sfL, enCol, ringEn, Color.FromArgb(170, 10, 12, 16), -1f, 0.36f);
+                                go.Restore(stE);
+                            }
+                        }
+                    }
+                    if (Tint) go.FillRectangle(Brushes.White, 0, 0, Math.Min(300, w), 40);
+                }
+                Premultiply(outbmp);
+            }
+            else
+            {
             using (var g = Graphics.FromImage(maskFill))
             using (var go = Graphics.FromImage(maskOut))
             using (var gc = Graphics.FromImage(colorMap))
             {
-                if (!subD2D)
-                {
-                    g.Clear(Color.Black);
-                    go.Clear(Color.Black);
-                    gc.Clear(Color.Black);
-                }
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 go.SmoothingMode = SmoothingMode.AntiAlias;
                 gc.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
@@ -8058,24 +8084,20 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
                     using (var spkBrush = new SolidBrush(Style.SpeakerColor))
                     using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
                     using (var sfL = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
-                    using (var f1 = new Font("Microsoft YaHei UI", (float)Math.Round(FitSize(g, line1, fontSize)), FontStyle.Regular, GraphicsUnit.Pixel))
+                    using (var f1 = MakeZhFont((float)Math.Round(FitSize(g, line1, fontSize)), FontStyle.Bold))
                     using (var f2 = EnFace(Style.MusicEnScroll
                             ? Math.Max(9f, (float)Style.EnPxFrom(fontSize))
                             : EnFitPx(en2, Math.Max(9f, (float)Style.EnPxFrom(fontSize)), Math.Max(400f, w - 16f), Math.Min(Math.Max(9f, (float)Style.EnPxFrom(fontSize)), Math.Max(11f, fontSize * 0.38f)))))
                     {
                         float h1 = f1.GetHeight(g);
                         float h2 = f2.GetHeight(g);
-                        // 原生 Column spacing 3 是 1080p 逻辑像素，这里按 DPI 一起放大；
-                        // 英文行整体缩了一档，行距同步收一点，两行才贴成一组
-                        float gap = 1.5f * Math.Max(1f, fontSize / Math.Max(1f, Style.SubSize));
+                        float gap = Math.Max(4f * scale, fontSize * 0.16f);
                         float totalH = 0;
                         if (line1.Length > 0) totalH += h1;
                         if (en2.Length > 0) totalH += h2 + gap;
                         float y = (h - totalH) / 2f;
                         string tag = TagText(speaker, Style.SpeakerModeMain);
-                        // 英文行对齐到中文正文（前缀那截不算）
                         float tagInk2 = 0f, bodyInk2 = 0f, bodyLeft2 = 0f;
-                        // 横向锚点：贴左/贴右时文字贴屏幕边（留 32 逻辑 px），否则居中
                         bool sideL = Style.SubSide == "left";
                         bool sideR = Style.SubSide == "right";
                         float sidePad = 32f * scale;
@@ -8083,7 +8105,6 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
                         {
                             if (tag.Length > 0)
                             {
-                                // 前缀用粉色，正文白色，整体居中：用墨迹宽度排版，绘制矩形多留一个字号防止尾字被裁
                                 var tgn = StringFormat.GenericTypographic;
                                 float tagInk = g.MeasureString(tag, f1, PointF.Empty, tgn).Width;
                                 tagInk2 = tagInk;
@@ -8095,7 +8116,6 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
                                 var rTag = new RectangleF(x0, y, w - x0, h1);
                                 var rTxt = new RectangleF(x0 + tagInk, y, w - x0 - tagInk, h1);
                                 DrawMasked(g, go, tag, f1, rTag, sfL, white, IsPolice ? Style.OutPolice : Style.OutRadio);
-                                // 原生：电台/播客是粉，路人是暖黄
                                 var tagColor = IsNpcSpeaker(speaker) ? npcTag : Style.SpeakerColor;
                                 using (var tb = new SolidBrush(tagColor))
                                     SubColor(gc, tag, f1, tb, rTag, sfL, RectangleF.Empty);
@@ -8120,13 +8140,10 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
                         {
                             var tgn2 = StringFormat.GenericTypographic;
                             float ink2 = g.MeasureString(en2, f2, PointF.Empty, tgn2).Width;
-                            // 「英文长句滚动」打开时保住字号：放不下就横向滚，不再压字号
                             float kickE = 8f * Style.UnitFor(LaneKey);
                             float enPad = 8f;
                             float avail2 = Math.Max(20f, w - enPad * 2);
                             float over2 = Math.Max(0f, ink2 - avail2);
-                            // 只超一点点时先把两侧留白收到 2px，多半就装下了；真装不下再交给滚动。
-                            // 这样「刚好压线」的长句不会既被裁掉半个字母、又反复抖。
                             if (over2 > 0f && over2 <= kickE)
                             {
                                 enPad = 2f;
@@ -8134,21 +8151,18 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
                                 over2 = Math.Max(0f, ink2 - avail2);
                             }
                             if (Style.MusicEnScroll) tickerOverflowSrc = over2;
-                            // 与 Tick() 用同一个门槛：小幅溢出直接贴边站住，不逐帧抖
                             if (over2 <= kickE) tickerOff = 0f;
                             float offE = over2 > kickE ? Math.Min(tickerOff, over2) : 0f;
-                            // 英文行跟整条中文对齐居中（两行中心同一条竖线），不再按「正文」单独偏一格
                             float bx2;
                             if (over2 > 0.5f) bx2 = enPad;
                             else if (sideL || sideR) bx2 = sideL ? sidePad : w - sidePad - ink2;
                             else bx2 = (w - ink2) / 2f;
                             if (bx2 < 8) bx2 = 8;
                             if (over2 <= 0.5f && bx2 + ink2 > w - 4) bx2 = Math.Max(8f, w - 4 - ink2);
-                            float enY = y + gap - h2 * 0.12f;
+                            float enY = line1.Length > 0 ? y + gap : y;
                             if (over2 > 0.5f) rect2 = new RectangleF(enPad, enY, avail2, h2);
                             else rect2 = new RectangleF(bx2, enY, ink2, h2);
                             var draw2 = new RectangleF(bx2 - offE, enY, Math.Max(avail2, ink2) + 6, h2);
-                            // 英文描边跟中文同粗，边缘才和中文一个质感
                             float ringEn = Style.EnRing(Style.EnOutRadio, IsPolice ? Style.OutPolice : Style.OutRadio);
                             var stE = g.Save(); var stEo = go.Save();
                             RectangleF clipE = RectangleF.Empty;
@@ -8165,27 +8179,18 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
                     }
                 }
             }
-            if (subD2D)
+            subMaskOn = false;
+            if (!FlushSubD2D(outbmp, w, h))
             {
-                subMaskOn = false;
-                if (!FlushSubD2D(outbmp, w, h))
-                {
-                    subD2DFailed = true;
-                    Log("[subD2D] flush failed, fallback to GDI+");
-                    using (var gt = Graphics.FromImage(outbmp)) gt.Clear(Color.Transparent);
-                }
-                if (Tint)
-                    using (var gt = Graphics.FromImage(outbmp))
-                        gt.FillRectangle(Brushes.White, 0, 0, Math.Min(300, w), 40);
+                subD2DFailed = true;
+                Log("[subD2D] flush failed, fallback to GDI+");
+                using (var gt = Graphics.FromImage(outbmp)) gt.Clear(Color.Transparent);
             }
-            else
-            {
-                if (Tint)
-                    using (var g = Graphics.FromImage(maskFill))
-                        g.FillRectangle(Brushes.White, 0, 0, Math.Min(300, w), 40);
-                CompositeColor(maskFill, maskOut, colorMap, outbmp);
-            }
+            if (Tint)
+                using (var gt = Graphics.FromImage(outbmp))
+                    gt.FillRectangle(Brushes.White, 0, 0, Math.Min(300, w), 40);
             if (Style.EnAlphaRadio < 100 && rect2.Height > 0) Style.FadeRect(outbmp, rect2, Style.EnAlphaRadio);
+            }
             // 原生 GameSubCaption.qml 的文字后面没有任何遮罩，这里也不铺
             bool wantDump = IsPolice ? DumpNextPolice : DumpNext;
             if (wantDump)
@@ -8320,12 +8325,182 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
         finally { bmp.UnlockBits(d); }
     }
 
+    // 现代无衬线字体探测（只枚举一次）：中文优先 MiSans / HarmonyOS / Noto / 思源，回退微软雅黑；
+    // 英文优先 Segoe UI Variable Text / Segoe UI，保证字面挺拔、笔画均衡。
+    static string _zhFontName, _enFontName;
+    static readonly object _fontPickLock = new object();
+
+    static string PickInstalledFont(string[] candidates, string fallback)
+    {
+        try
+        {
+            using (var fc = new System.Drawing.Text.InstalledFontCollection())
+            {
+                var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var fam in fc.Families) set.Add(fam.Name);
+                for (int i = 0; i < candidates.Length; i++)
+                    if (set.Contains(candidates[i])) return candidates[i];
+            }
+        }
+        catch { }
+        return fallback;
+    }
+
+    public static string ZhFontName
+    {
+        get
+        {
+            if (_zhFontName != null) return _zhFontName;
+            lock (_fontPickLock)
+            {
+                if (_zhFontName == null)
+                    _zhFontName = PickInstalledFont(
+                        new[] { "MiSans", "HarmonyOS Sans SC", "Noto Sans SC", "Source Han Sans SC", "Microsoft YaHei UI", "Microsoft YaHei" },
+                        "Microsoft YaHei UI");
+            }
+            return _zhFontName;
+        }
+    }
+
+    public static string EnFontName
+    {
+        get
+        {
+            if (_enFontName != null) return _enFontName;
+            lock (_fontPickLock)
+            {
+                if (_enFontName == null)
+                    _enFontName = PickInstalledFont(
+                        new[] { "Segoe UI Variable Text", "Segoe UI" },
+                        ZhFontName);
+            }
+            return _enFontName;
+        }
+    }
+
+    public static Font MakeFont(string familyName, float px, FontStyle style)
+    {
+        float sz = Math.Max(9f, px);
+        try
+        {
+            var fam = new FontFamily(familyName);
+            FontStyle use = fam.IsStyleAvailable(style) ? style
+                          : (fam.IsStyleAvailable(FontStyle.Regular) ? FontStyle.Regular : style);
+            return new Font(fam, sz, use, GraphicsUnit.Pixel);
+        }
+        catch
+        {
+            return new Font("Microsoft YaHei UI", sz, FontStyle.Regular, GraphicsUnit.Pixel);
+        }
+    }
+
+    public static Font MakeZhFont(float px, FontStyle style)
+    {
+        return MakeFont(ZhFontName, (float)Math.Round(px), style);
+    }
+
+    public static Font MakeEnFont(float px, FontStyle style)
+    {
+        return MakeFont(EnFontName, (float)Math.Round(px), style);
+    }
+
+    public static void SetupQuality(Graphics g)
+    {
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        g.CompositingQuality = CompositingQuality.HighQuality;
+        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+    }
+
+    // 统一高质量矢量描边字幕绘制（非预乘 ARGB 画布，绘制完成后由 Premultiply 转预乘）：
+    // 顺序严格为：柔和投影 → 圆角外描边（DrawPath）→ 实心字面填充（FillPath）。
+    // 描边宽度按字号等比缩放（默认 ring=1 时外扩视觉约 1.2~1.5px），暗底清爽、亮底清晰。
+    public static void DrawCrispText(Graphics g, string text, Font f, RectangleF r, StringFormat sf,
+                                     Color fillColor, float ring, Color outlineColor, float shadowDy = -1f, float shadowAlpha = 0.42f)
+    {
+        if (string.IsNullOrEmpty(text) || fillColor.A <= 0) return;
+        float aScale = fillColor.A / 255f;
+        float outerW = ring > 0f ? Math.Max(1.2f, Math.Min(1.5f, f.Size * 0.042f)) * ring : 0f;
+        float penW = Math.Min(f.Size * 0.24f, outerW * 2f);
+        float shDy = shadowDy >= 0f ? shadowDy : Math.Max(1.2f, f.Size * 0.05f);
+
+        using (var path = new GraphicsPath(FillMode.Winding))
+        using (var sfUse = (sf != null ? (StringFormat)sf.Clone() : (StringFormat)StringFormat.GenericTypographic.Clone()))
+        {
+            sfUse.FormatFlags = (sfUse.FormatFlags | StringFormatFlags.NoClip) & ~StringFormatFlags.LineLimit;
+            // GDI+ AddString 在 rect.Height 略小于字体内部行框时会整行静默丢弃（pts=0）。
+            // 这里在不改变对齐基线的前提下扩高安全矩形，彻底杜绝丢字。
+            float fh = f.GetHeight(g);
+            float safeH = Math.Max(r.Height, Math.Max(fh, f.Size * 1.6f) * 1.8f);
+            float addY = sfUse.LineAlignment == StringAlignment.Center ? r.Y + (r.Height - safeH) * 0.5f
+                       : (sfUse.LineAlignment == StringAlignment.Far ? r.Bottom - safeH : r.Y);
+            float addW = (sfUse.Alignment == StringAlignment.Near && (sfUse.FormatFlags & StringFormatFlags.NoWrap) != 0)
+                       ? Math.Max(r.Width, f.Size * (text.Length + 4))
+                       : r.Width;
+            var addRect = new RectangleF(r.X, addY, addW, safeH);
+            path.AddString(text, f.FontFamily, (int)f.Style, f.Size, addRect, sfUse);
+            if (path.PointCount == 0) return;
+
+            // 1) 轻盈柔和的向下投影（增强亮/杂背景可读性）
+            if (shadowAlpha > 0.01f && shDy > 0.1f)
+            {
+                int sa = Math.Max(0, Math.Min(255, (int)Math.Round(255f * shadowAlpha * aScale)));
+                if (sa > 2)
+                {
+                    var st = g.Save();
+                    g.TranslateTransform(0f, shDy);
+                    Color shCol = Color.FromArgb(sa, 0, 0, 0);
+                    if (penW > 0.4f)
+                    {
+                        using (var sp = new Pen(Color.FromArgb(Math.Max(1, sa * 3 / 4), 0, 0, 0), penW * 0.9f))
+                        {
+                            sp.LineJoin = LineJoin.Round;
+                            sp.StartCap = LineCap.Round;
+                            sp.EndCap = LineCap.Round;
+                            g.DrawPath(sp, path);
+                        }
+                    }
+                    using (var sb = new SolidBrush(shCol))
+                        g.FillPath(sb, path);
+                    g.Restore(st);
+                }
+            }
+
+            // 2) 圆角外描边（严格先于 FillPath 绘制，避免吃掉内部字面笔画）
+            if (penW > 0.2f && outlineColor.A > 0)
+            {
+                int oa = Math.Max(0, Math.Min(255, (int)Math.Round(outlineColor.A * aScale)));
+                if (oa > 2)
+                {
+                    using (var pen = new Pen(Color.FromArgb(oa, outlineColor.R, outlineColor.G, outlineColor.B), penW))
+                    {
+                        pen.LineJoin = LineJoin.Round;
+                        pen.StartCap = LineCap.Round;
+                        pen.EndCap = LineCap.Round;
+                        g.DrawPath(pen, path);
+                    }
+                }
+            }
+
+            // 3) 实心字面填充（最后覆盖，边缘锐利、笔画饱满）
+            using (var fb = new SolidBrush(fillColor))
+                g.FillPath(fb, path);
+        }
+    }
+
+    public static float CrispOutlinePad(float fontPx, float ring)
+    {
+        float outerW = ring > 0f ? Math.Max(1.2f, Math.Min(1.5f, fontPx * 0.042f)) * ring : 0f;
+        return (float)Math.Ceiling(Math.Min(fontPx * 0.12f, outerW) + Math.Max(1.2f, fontPx * 0.05f)) + 3f;
+    }
+
     // 英文行统一走拉丁字体、字号取整：
     //   1) 中文那套字体的拉丁字重跟中文一样重，上下两行会互相抢，看着就是两块不相干的东西；
     //   2) 小数磅值会被 GDI+ 先渲染再缩放，边缘糊一层，像重影。
     public static Font EnFace(float pxPixels)
     {
-        return new Font("Segoe UI", Math.Max(10f, (float)Math.Round(pxPixels)), FontStyle.Regular, GraphicsUnit.Pixel);
+        return MakeEnFont(Math.Max(10f, (float)Math.Round(pxPixels)), FontStyle.Regular);
     }
 
     // 英文色跟中文一致（用户要「平常就好」）：只用字体和字号区分主次，不靠压暗
@@ -8341,7 +8516,7 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
     {
         if (s == null || s.Length == 0) return px;
         using (var g = Graphics.FromHwnd(IntPtr.Zero))
-        using (var f = new Font("Segoe UI", Math.Max(10f, (float)Math.Round(px)), FontStyle.Regular, GraphicsUnit.Pixel))
+        using (var f = MakeEnFont(Math.Max(10f, (float)Math.Round(px)), FontStyle.Regular))
         {
             float w = g.MeasureString(s, f, PointF.Empty, StringFormat.GenericTypographic).Width;
             if (w <= maxW || w <= 0f) return px;
@@ -8580,7 +8755,7 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
     static float FitSize(Graphics g, string s, float size)
     {
         if (s.Length == 0) return size;
-        using (var f = new Font("Microsoft YaHei UI", size, FontStyle.Bold, GraphicsUnit.Pixel))
+        using (var f = MakeZhFont(size, FontStyle.Bold))
         {
             float w = g.MeasureString(s, f).Width;
             // 上限跟着分辨率走：1920 宽是 1500px，4K 就是 3000px，
@@ -9027,7 +9202,7 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
         finally { bmp.UnlockBits(data); }
     }
 
-    static void Premultiply(Bitmap bmp)
+    public static void Premultiply(Bitmap bmp)
     {
         var rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
         var data = bmp.LockBits(rect, ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
@@ -9969,29 +10144,43 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
             var rects = new List<RectangleF>();
             var cols = new List<Color>();
             forceGdi = animating;   // 滚动/换句期间走 GDI+，静止交给 D2D
-
-            using (var g = Graphics.FromImage(maskFill))
-            using (var go = Graphics.FromImage(maskOut))
-            {
-                g.Clear(Color.Black);
-                go.Clear(Color.Black);
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                go.SmoothingMode = SmoothingMode.AntiAlias;
-                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-                go.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-                if (visibleOn && (Style.MusicOn || Hud.MusicPreviewOn) && cur != null)
-                {
-                    Draw(g, go, rects, cols, w, h, true);    // 先画上/下句
-                    Draw(g, go, rects, cols, w, h, false);   // 标题/歌手/分隔线/当前句压在上面
-                }
-            }
-            pt1 = Worker.NowUs();
-            // 换句/滚动那 300ms 内每帧参数都在变，D2D 缓存命中不了，只能重画重回读；
-            // 而这一段正是游戏里 comp 涨到 20~216ms 的时候。动画期间退回 GDI+ 三层合成
-            // （纯 CPU，约 2ms，不排队 GPU），静止后再交给 D2D——静止帧有签名缓存，连回读都省。
             bool d2dOk = UseD2DLyric && !forceGdi;
-            if (!(d2dOk && RenderD2D(w, h, outbmp)))
-                Hud.CompositeRows(maskFill, maskOut, outbmp, rects, cols);
+            if (d2dOk)
+            {
+                using (var g = Graphics.FromImage(maskFill))
+                using (var go = Graphics.FromImage(maskOut))
+                {
+                    g.Clear(Color.Black);
+                    go.Clear(Color.Black);
+                    Hud.SetupQuality(g);
+                    Hud.SetupQuality(go);
+                    if (visibleOn && (Style.MusicOn || Hud.MusicPreviewOn) && cur != null)
+                    {
+                        Draw(g, go, rects, cols, w, h, true);
+                        Draw(g, go, rects, cols, w, h, false);
+                    }
+                }
+                pt1 = Worker.NowUs();
+                if (!RenderD2D(w, h, outbmp))
+                    Hud.CompositeRows(maskFill, maskOut, outbmp, rects, cols);
+            }
+            else
+            {
+                using (var g = Graphics.FromImage(outbmp))
+                using (var go = Graphics.FromImage(maskOut))
+                {
+                    g.Clear(Color.Transparent);
+                    Hud.SetupQuality(g);
+                    Hud.SetupQuality(go);
+                    if (visibleOn && (Style.MusicOn || Hud.MusicPreviewOn) && cur != null)
+                    {
+                        Draw(g, go, rects, cols, w, h, true);    // 先画上/下句
+                        Draw(g, go, rects, cols, w, h, false);   // 标题/歌手/分隔线/当前句压在上面
+                    }
+                }
+                pt1 = Worker.NowUs();
+                Hud.Premultiply(outbmp);
+            }
             pt2 = Worker.NowUs();
             if (visibleOn && (Style.MusicOn || Hud.MusicPreviewOn) && cur != null)
             {
@@ -10234,10 +10423,11 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
         float right = w - pad;
         float lx = alignLeft;                             // 左对齐时的起点
 
-        float hTitle = size * 0.75f * 1.6f;
-        float hArtist = size * 0.5625f * 1.8f;
-        float hZh = size * 1.30f;     // 中文行占位
-        float hEn = Style.MusicEn ? Math.Max(size * 0.80f, EnPx(size) * 1.18f) : 0f;   // 译文占位（关掉英文歌词就是 0）
+        float hTitle = size * 0.78f * 1.48f;
+        float hArtist = size * 0.56f * 1.55f;
+        float hZh = size * 1.32f;     // 中文行占位（严格 1:1 字面比例）
+        float enGap = Style.MusicEn ? Math.Max(4f * scale, size * 0.12f) : 0f;
+        float hEn = Style.MusicEn ? Math.Max(size * 0.80f, EnPx(size) * 1.24f) + enGap : 0f;   // 原词占位（关掉英文歌词就是 0）
         float hLine = hZh + hEn;      // 固定节距
 
         float y = size * 0.30f;
@@ -10263,23 +10453,36 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
         }
         if (!softPass)
         {
-            RowR(g, go, cur.Title, size * 0.75f, FontStyle.Regular, titleC, y, hTitle, rowW, right, rects, cols, 0.72f);
-            RowR(g, go, cur.Artist, size * 0.5625f, FontStyle.Regular, artistC, y + hTitle, hArtist, rowW, right, rects, cols, 0.82f);
+            RowR(g, go, cur.Title, size * 0.78f, FontStyle.Bold, titleC, y, hTitle, rowW, right, rects, cols, 0.72f, 1f, 0.75f);
+            RowR(g, go, cur.Artist, size * 0.56f, FontStyle.Regular, Tint(Style.Blend(Style.MusicTitleColor, Color.Black, 0.18f), Math.Max(0, (int)Math.Round(Style.MusicTitleAlpha * 0.82f))), y + hTitle, hArtist, rowW, right, rects, cols, 0.82f, 1f, 0.60f);
 
-            // 歌名/歌手下面那条分隔线：原来 96px 宽 + (46,46,48)，压在游戏暗画面上几乎看不见，
-            // 现在按歌词块宽度的 45% 走（最长 360px）+ 提亮到 158 灰，粗细 2px
-            Color divC = Color.FromArgb(255, 158, 160, 170);
+            // 歌名/歌手下面那条分隔线：柔和半透明圆角细条，不再硬黑刺眼
+            Color divC = Color.FromArgb(Math.Max(40, Math.Min(200, Style.MusicTitleAlpha * 145 / 100)), 210, 218, 232);
             using (var lb = new SolidBrush(divC))
             {
                 float lw = Math.Min(rowW * 0.45f, 360f * scale);
                 if (lw < 96 * scale) lw = Math.Min(rowW, 96 * scale);
                 float lxPos = alignRight ? right - lw : lx;
                 var lr = new RectangleF(lxPos, y + hTitle + hArtist + 6 * scale, lw, Math.Max(1.5f, 2f * scale));
-                g.FillRectangle(lb, lr);
-                go.FillRectangle(lb, lr);
-                rects.Add(lr);
-                cols.Add(divC);
-                dline.Add(new DLine { R = lr, C = divC });
+                if (UseD2DLyric && !forceGdi)
+                {
+                    g.FillRectangle(lb, lr);
+                    go.FillRectangle(lb, lr);
+                    rects.Add(lr);
+                    cols.Add(divC);
+                    dline.Add(new DLine { R = lr, C = divC });
+                }
+                else
+                {
+                    using (var dp = new GraphicsPath())
+                    {
+                        float rr = lr.Height * 0.5f;
+                        dp.AddArc(lr.X, lr.Y, rr * 2, lr.Height, 90, 180);
+                        dp.AddArc(lr.Right - rr * 2, lr.Y, rr * 2, lr.Height, 270, 180);
+                        dp.CloseFigure();
+                        g.FillPath(lb, dp);
+                    }
+                }
             }
         }
         y += hTitle + hArtist;
@@ -10377,7 +10580,8 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
             try { System.IO.File.AppendAllText(@"E:\xl\GtaSub\cue-debug.log", "CUE k=" + k + " n=" + cur.Cues.Count + " lk=" + lastK + " hIdx=" + heldIdx + " held=[" + (held == null ? "-" : CueZh(held)) + "] asCur=" + curIsHeld + " prev=[" + (prev == null ? "-" : CueZh(prev)) + "] next=[" + (next == null ? "-" : CueZh(next)) + "] cur=[" + (curc == null ? "-" : CueZh(curc)) + "] anim=" + animating + "\r\n"); } catch { }
         float extra = ExtraH;
         float curSlot = hZh + zhExtra * ExtraRowHeight + hEn + enExtra * EnRowHeight;
-        float nbSize = size * 0.88f;         // 上下句比当前句略小，层次更像原生
+        float nbSize = size * 0.80f;         // 上下句比当前句柔和缩小，层级清晰
+        Color nbColor = Color.FromArgb(Math.Max(0, Math.Min(255, (int)Math.Round(neighbor.A * 0.72f))), neighbor.R, neighbor.G, neighbor.B);
         // ── 滚轮（老虎机鼓轮）模型 ──
         // 三格歌词挂在一个竖直鼓轮的圆周上，换句是鼓轮在转、不是整块平移：
         //   每格有自己的弧角 φ，屏幕位移 = R·sin(φ)，纵向高度 = 原高·cos(φ)。
@@ -10406,7 +10610,7 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
         float rollPrev = Rup * ((float)Math.Sin(phiP) - (float)Math.Sin(-dphi));
         float rollMain = Rdn * (float)Math.Sin(phiC);
         float rollNext = Rdn * ((float)Math.Sin(phiN) - (float)Math.Sin(dphi));
-        // 严格保持 1:1 正常字面比例（不再用 cos(phi) 纵向压扁/横向拉伸汉字），仅保留平滑位置滚轮。
+        // 严格保持 1:1 正常字面比例（不再用 cos(phi) 纵向压扁/横向拉伸汉字），仅保留平滑位置滚轮与明暗/字号层级。
         float ysPrev = 1f;
         float ysNext = 1f;
 
@@ -10441,7 +10645,7 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
             float py = curTop - stepUp;
             if (animating && dphi > 0.01f)
                 py += (stepUp / (float)Math.Sin(dphi)) * ((float)Math.Sin(phiP) - (float)Math.Sin(-dphi));
-            Color pc = animating ? Mix2(main, neighbor, pAnim) : neighbor;
+            Color pc = animating ? Mix2(main, nbColor, pAnim) : nbColor;
             ArcRow(g, go, ptxt, psz, pc, py, hZh, rowW, right, rects, cols, Style.MusicArc, +1, ysPrev);
         }
         // 滚动时最上面那句要跟着滑出去、同时淡掉：只画 prev 的话，屏幕上原本最上面那一行
@@ -10461,17 +10665,18 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
             float roll2 = Rup * ((float)Math.Sin(phi2) - (float)Math.Sin(-dphi));
             float py2 = curTop - (hZh + GapPx) + roll2;
             float ys2 = 1f;
-            int a2 = (int)(neighbor.A * (1f - pAnim));
+            int a2 = (int)(nbColor.A * (1f - pAnim));
             if (a2 > 4)
             {
-                Color pc2 = Color.FromArgb(Math.Min(255, a2), neighbor.R, neighbor.G, neighbor.B);
+                Color pc2 = Color.FromArgb(Math.Min(255, a2), nbColor.R, nbColor.G, nbColor.B);
                 ArcRow(g, go, prev2RowText, nbSize, pc2, py2, hZh, rowW, right, rects, cols, Style.MusicArc, +1, ys2);
             }
         }
         if (curc != null && !softPass)
         {
-            Color curColor = (!animating && curIsHeld) ? neighbor : (animating ? Mix2(neighbor, main, pAnim) : main);   // 从下面转上来时由暗转亮
-            if (curIsHeld) enC = neighbor;   // 间奏时英文和中文用同一个色（连 alpha 一起），不能只 Blend RGB，否则英文会显得更亮   // 间奏 hold 时英文也不上主色
+            Color curColor = (!animating && curIsHeld) ? nbColor : (animating ? Mix2(nbColor, main, pAnim) : main);   // 从下面转上来时由暗转亮
+            if (curIsHeld) enC = nbColor;   // 间奏时英文和中文用同一个色（连 alpha 一起）
+            else enC = Tint(Style.EnCol(Style.EnColorMusic, main), Math.Max(0, (int)Math.Round(Style.EnAlphaMusic * 0.88f * Style.MusicAlpha / 100f)));
             string zh = curc.Translation.Length > 0 ? curc.Translation : curc.Original;
             string en = Style.MusicEn && curc.Translation.Length > 0 ? curc.Original : "";
             int boxL = Math.Max(1, Math.Min(3, Style.MusicBoxLines));
@@ -10506,7 +10711,7 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
             {
                 float rh = i == 0 ? hZh : ExtraRowHeight;
                 if (en.Length == 0 && pageCount == 1 && !Style.MusicFixedBox) rh = curSlot;   // 没有译文：中文占满整格居中
-                RowR(g, go, zl[pageStart + i], size, FontStyle.Regular, curColor, off, rh, rowW, right, rects, cols, 0.92f, 1f);
+                RowR(g, go, zl[pageStart + i], size, FontStyle.Bold, curColor, off, rh, rowW, right, rects, cols, 0.92f, 1f, 0.95f);
                 off += rh;
             }
             float bottom = off + (en.Length > 0 ? hEn : 0f);   // 本句实际内容底（已含 rollMain）
@@ -10514,14 +10719,15 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
             // 英文原句一行到底：放得下就正常对齐，放不下就横向滚动（同卡片下方那条窄条）
             if (en.Length > 0)
             {
+                float enY = off + enGap;
+                float enH = Math.Max(1f, hEn - enGap);
                 if (Style.MusicEnScroll)
-                    RowRTicker(g, go, en, EnPx(size), enC, off, hEn, enBand, right, rects, cols);
+                    RowRTicker(g, go, en, EnPx(size), enC, enY, enH, enBand, right, rects, cols);
                 else
                 {
                     // 关掉滚动：一行到底，放不下就截断加省略号（不折行、不滚）
                     enTickering = false; enScrollKey = null;
-                    RowREllipsis(g, go, en, EnPx(size), Style.EnFade(Style.EnCol(Style.EnColorMusic, enC), Style.EnAlphaMusic), off, hEn, enBand, right, rects, cols);
-
+                    RowREllipsis(g, go, en, EnPx(size), enC, enY, enH, enBand, right, rects, cols);
                 }
             }
 
@@ -10531,7 +10737,7 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
             if (next != null)
             {
                 // 还没到第一句（前奏）：把下一句直接摆在中间，不留空格
-                RowR(g, go, Show(next), size, FontStyle.Regular, neighbor, y + rollMain, curSlot, rowW, right, rects, cols);
+                RowR(g, go, Show(next), size, FontStyle.Regular, nbColor, y + rollMain, curSlot, rowW, right, rects, cols, 1f, 1f, 0.65f);
                 next = null;
             }
         }
@@ -10542,7 +10748,7 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
             // 非固定框仍按整格走，保持老样子
             float ny = curTop + stepDown + rollNext;   // 下句同样严格一格，跟着轮子转
             // 下句也固定一行 + 省略号：长句硬截会把后半句直接吞掉，看着像掉字
-            ArcRow(g, go, OneLine(g, Show(next), nbSize, rowW), nbSize, neighbor, ny, hZh, rowW, right, rects, cols, Style.MusicArc, -1, ysNext);
+            ArcRow(g, go, OneLine(g, Show(next), nbSize, rowW), nbSize, nbColor, ny, hZh, rowW, right, rects, cols, Style.MusicArc, -1, ysNext);
         }
         lastSlotH = curSlot;
         if (gsClipG != null) { g.Restore(gsClipG); go.Restore(gsClipGo); }
@@ -10556,7 +10762,7 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
         string ck = s + "|" + (int)Math.Round(fontPx * 4) + "|" + (int)maxW;
         lock (oneLineCache) { string hit; if (oneLineCache.TryGetValue(ck, out hit)) return hit; }
         string t = s;
-        using (var f = new Font("Microsoft YaHei UI", fontPx, FontStyle.Regular, GraphicsUnit.Pixel))
+        using (var f = Hud.MakeZhFont(fontPx, FontStyle.Regular))
         {
             if (g.MeasureString(t, f).Width > maxW)
             {
@@ -10598,7 +10804,7 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
     {
         var res = new List<string>();
         if (string.IsNullOrEmpty(s) || maxLines <= 0) return res;
-        using (var f = new Font("Microsoft YaHei UI", fontPx, FontStyle.Regular, GraphicsUnit.Pixel))
+        using (var f = Hud.MakeZhFont(fontPx, FontStyle.Regular))
         {
             Func<string, float> W = t => g.MeasureString(t, f).Width;
             string rest = s.Trim();
@@ -10764,21 +10970,20 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
     // 不再因为差几个单词就往下一行折、把一句歌切成好几段。
     // 英文原句那条：整行先渲成一张位图（描边一次算完），滚动时只是平移贴图。
     // 以前的写法每帧要 8 次 DrawString 一条几百上千像素宽的长句，30fps 就把一个核吃满了
-    Bitmap enBmp, enOutBmp; string enKey;
+    Bitmap enBmp; string enKey;
     void RowRTicker(Graphics g, Graphics go, string text, float sizePx, Color c,
                     float y, float rowH, float rowW, float right,
                     List<RectangleF> rects, List<Color> cols)
     {
         if (string.IsNullOrEmpty(text)) return;
-        float ring = Style.EnRing(Style.EnOutMusic, Style.OutMusic);
-        int pad = (int)Math.Ceiling(Math.Max(0f, ring)) + 2;
+        float ring = Style.EnRing(Style.EnOutMusic, Style.OutMusic) * 0.78f;
+        bool d2dMode = UseD2DLyric && !forceGdi;
         float tw, hh, by;
         float usePx = sizePx;
-        // 英文一句到底放不下时：先等比缩字号（最低 70%），让整句在一行内放完，
-        // 不再一上来就跑马灯——滚动时的静态画面只露中段，首尾像被切掉
-        using (var fm = new Font("Microsoft YaHei UI", sizePx, FontStyle.Regular, GraphicsUnit.Pixel))
+        // 英文一句到底放不下时：先等比缩字号（最低 70%），让整句在一行内放完
+        using (var fm = Hud.MakeEnFont(sizePx, FontStyle.Regular))
         {
-            float mw = g.MeasureString(text, fm).Width;
+            float mw = g.MeasureString(text, fm, PointF.Empty, StringFormat.GenericTypographic).Width;
             if (rowW > 0 && mw > rowW)
             {
                 float k = rowW / mw;
@@ -10786,60 +10991,48 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
                 usePx = sizePx * k;
             }
         }
-        using (var f = new Font("Microsoft YaHei UI", usePx, FontStyle.Regular, GraphicsUnit.Pixel))
+        int pad = (int)Math.Ceiling(Hud.CrispOutlinePad(usePx, ring)) + 1;
+        using (var f = Hud.MakeEnFont(usePx, FontStyle.Regular))
         {
-            tw = g.MeasureString(text, f).Width;
+            tw = g.MeasureString(text, f, PointF.Empty, StringFormat.GenericTypographic).Width;
             hh = f.GetHeight(g);
             by = y + (rowH - hh) / 2f;
-            string key = text + "|" + ((int)usePx) + "|" + ((int)(ring * 10));
+            string key = text + "|" + ((int)Math.Round(usePx * 4f)) + "|" + ((int)(ring * 10)) + "|" + (d2dMode ? "d" : c.ToArgb().ToString("X8"));
             if (enBmp == null || enKey != key)
             {
-                // 不能 Dispose：同一帧里上/下句和本句会各调一次本函数，第二次换 key 时
-                // 第一张图可能已经进了 dtick 队列，Dispose 掉再访问 Width 就抛“参数无效”。
-                // 跑马灯位图一张几百 KB、每句最多换两次，交给 GC 回收即可。
-                var nb = new Bitmap(Math.Max(8, (int)Math.Ceiling(tw) + pad * 2), Math.Max(8, (int)Math.Ceiling(hh) + pad * 2), PixelFormat.Format32bppArgb);
-                var no = new Bitmap(nb.Width, nb.Height, PixelFormat.Format32bppArgb);
+                var nb = new Bitmap(Math.Max(8, (int)Math.Ceiling(tw) + pad * 2 + 2), Math.Max(8, (int)Math.Ceiling(hh) + pad * 2), PixelFormat.Format32bppArgb);
                 using (var ng = Graphics.FromImage(nb))
-                using (var ngo = Graphics.FromImage(no))
+                using (var sf2 = (StringFormat)StringFormat.GenericTypographic.Clone())
                 {
-                    ng.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-                    ngo.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-                    using (var b2 = new SolidBrush(Color.White))
-                    using (var sf2 = new StringFormat
+                    ng.Clear(Color.Transparent);
+                    Hud.SetupQuality(ng);
+                    sf2.Alignment = StringAlignment.Near;
+                    sf2.LineAlignment = StringAlignment.Center;
+                    sf2.FormatFlags |= StringFormatFlags.NoWrap;
+                    var rr = new RectangleF(pad, pad, tw + 4, hh);
+                    if (d2dMode)
                     {
-                        Alignment = StringAlignment.Near,
-                        LineAlignment = StringAlignment.Center,
-                        FormatFlags = StringFormatFlags.NoWrap
-                    })
+                        using (var b2 = new SolidBrush(Color.White))
+                            ng.DrawString(text, f, b2, rr, sf2);
+                    }
+                    else
                     {
-                        var rr = new RectangleF(pad, pad, tw + 1, hh);
-                        ng.DrawString(text, f, b2, rr, sf2);
-                        if (ring > 0f)
-                        {
-                            int n = ring < 1.5f ? 8 : (ring < 3f ? 12 : 20);
-                            for (int k2 = 0; k2 < n; k2++)
-                            {
-                                double a = Math.PI * 2 * k2 / n;
-                                float dx = (float)(Math.Cos(a) * ring), dy = (float)(Math.Sin(a) * ring);
-                                ngo.DrawString(text, f, b2, new RectangleF(rr.X + dx, rr.Y + dy, rr.Width, rr.Height), sf2);
-                            }
-                        }
+                        Hud.DrawCrispText(ng, text, f, rr, sf2, c, ring, Color.FromArgb(170, 10, 12, 16), -1f, 0.34f);
                     }
                 }
-                enBmp = nb; enOutBmp = no; enKey = key;
+                enBmp = nb; enKey = key;
             }
         }
         if (tw <= rowW)
         {
             float x0 = alignRight ? right - tw : alignLeft;
-            if (UseD2DLyric && !forceGdi)
+            if (d2dMode)
             {
                 dtick.Add(new DTick { Bmp = enBmp, X = x0 - pad, Y = by - pad, Off = 0f, Pad = pad, Clip = new RectangleF(x0, by, tw + 1, hh), C = c });
                 enTickering = false; enScrollKey = null;
                 return;
             }
             g.DrawImage(enBmp, (int)Math.Round(x0 - pad), (int)Math.Round(by - pad), enBmp.Width, enBmp.Height);
-            if (ring > 0f && enOutBmp != null) go.DrawImage(enOutBmp, (int)Math.Round(x0 - pad), (int)Math.Round(by - pad), enOutBmp.Width, enOutBmp.Height);
             rects.Add(new RectangleF(x0, by, tw + 1, hh)); cols.Add(c);
             enTickering = false;
             enScrollKey = null;
@@ -10854,21 +11047,17 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
         float off = (tnow % cycle) * speed;
         if (off > span) off = span;
         float clipX = alignRight ? right - rowW : alignLeft;
-        var clip = new RectangleF(clipX, by, rowW, hh + 2f);
-        if (UseD2DLyric && !forceGdi)
+        var clip = new RectangleF(clipX, by - pad, rowW + pad * 0.5f, hh + pad * 2);
+        if (d2dMode)
         {
-            dtick.Add(new DTick { Bmp = enBmp, X = clipX - off - pad, Y = by - pad, Off = off, Pad = pad, Clip = clip, C = c });
+            dtick.Add(new DTick { Bmp = enBmp, X = clipX - off - pad, Y = by - pad, Off = off, Pad = pad, Clip = new RectangleF(clipX, by, rowW, hh + 2f), C = c });
             enTickering = true;
             return;
         }
         var s1 = g.Save();
-        var s2 = go.Save();
         g.SetClip(clip);
-        go.SetClip(clip);
         g.DrawImage(enBmp, (int)Math.Round(clipX - off - pad), (int)Math.Round(by - pad), enBmp.Width, enBmp.Height);
-        if (ring > 0f && enOutBmp != null) go.DrawImage(enOutBmp, (int)Math.Round(clipX - off - pad), (int)Math.Round(by - pad), enOutBmp.Width, enOutBmp.Height);
         g.Restore(s1);
-        go.Restore(s2);
         rects.Add(clip); cols.Add(c);
         enTickering = true;
     }
@@ -10877,33 +11066,30 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
                       List<RectangleF> rects, List<Color> cols)
     {
         if (string.IsNullOrEmpty(text)) return;
-        using (var f = new Font("Microsoft YaHei UI", sizePx, FontStyle.Regular, GraphicsUnit.Pixel))
-        using (var b = new SolidBrush(Color.White))
-        using (var sf = new StringFormat
+        float ringE = Style.EnRing(Style.EnOutMusic, Style.OutMusic) * 0.78f;
+        using (var f = Hud.MakeEnFont(sizePx, FontStyle.Regular))
+        using (var sf = (StringFormat)StringFormat.GenericTypographic.Clone())
         {
-            Alignment = StringAlignment.Near,
-            LineAlignment = StringAlignment.Center,
-            FormatFlags = StringFormatFlags.NoWrap
-        })
-        {
+            sf.Alignment = StringAlignment.Near;
+            sf.LineAlignment = StringAlignment.Center;
+            sf.FormatFlags |= StringFormatFlags.NoWrap;
             string t = text;
-            if (g.MeasureString(t, f).Width > rowW)
+            if (g.MeasureString(t, f, PointF.Empty, StringFormat.GenericTypographic).Width > rowW)
             {
                 int n = t.Length;
-                while (n > 1 && g.MeasureString(t.Substring(0, n) + "…", f).Width > rowW) n--;
+                while (n > 1 && g.MeasureString(t.Substring(0, n) + "…", f, PointF.Empty, StringFormat.GenericTypographic).Width > rowW) n--;
                 t = t.Substring(0, n).TrimEnd() + "…";
             }
-            float tw = Math.Min(rowW, g.MeasureString(t, f).Width);
+            float tw = Math.Min(rowW, g.MeasureString(t, f, PointF.Empty, StringFormat.GenericTypographic).Width);
             float hh = f.GetHeight(g);
             float x = alignRight ? right - tw : alignLeft;
             if (UseD2DLyric && !forceGdi)
             {
-                float ringE = Style.EnRing(Style.EnOutMusic, Style.OutMusic);
                 dtxt.Add(new DTxt { T = t, X = x, Y = y + (rowH - hh) / 2, Sz = sizePx, Ring = ringE, H = hh, Argb = (uint)c.ToArgb(), Soft = inSoftPass, W = tw, Ys = 1f });
                 return;
             }
-            var r = new RectangleF(x, y + (rowH - hh) / 2, tw + 1, hh);
-            Hud.DrawMasked(g, go, t, f, r, sf, b, Style.EnRing(Style.EnOutMusic, Style.OutMusic));
+            var r = new RectangleF(x, y + (rowH - hh) / 2, tw + 4, hh);
+            Hud.DrawCrispText(g, t, f, r, sf, c, ringE, Color.FromArgb(170, 10, 12, 16), -1f, 0.34f);
             rects.Add(r); cols.Add(c);
         }
     }    // 单行沿弧线画（模仿圆形轮盘）：每个字按它在行内的横向位置绕自身转一点，
@@ -10922,7 +11108,7 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
     {
         if (rowH <= 0 || rowW <= 0) return;
         // 滚轮只做上下：行内不再左右弯，严格保持 1:1 正常字面比例
-        RowR(g, go, text, sizePx, FontStyle.Regular, c, y, rowH, rowW, right, rects, cols, 1f, 1f);
+        RowR(g, go, text, sizePx, FontStyle.Regular, c, y, rowH, rowW, right, rects, cols, 1f, 1f, 0.62f);
         return;
         float sz = sizePx;
         string tt = Fit(g, ref sz, text, rowW, FontStyle.Regular);
@@ -11022,21 +11208,19 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
     }
     void RowR(Graphics g, Graphics go, string text, float sizePx, FontStyle st, Color c,
               float y, float rowH, float rowW, float right,
-              List<RectangleF> rects, List<Color> cols, float minScale = 1f, float yScale = 1f)
+              List<RectangleF> rects, List<Color> cols, float minScale = 1f, float yScale = 1f, float outlineScale = 1f)
     {
         rowCalls++;
         if (text == null || text.Length == 0) return;
         float sz = sizePx;
         string t = Fit(g, ref sz, text, rowW, st, minScale);
         if (t.Length == 0) return;
-        float ring = Style.EnRing(Style.EnOutMusic, Style.OutMusic);
-        int pad = (int)Math.Ceiling(Math.Max(0f, ring)) + 2;
+        float ring = Style.EnRing(Style.EnOutMusic, Style.OutMusic) * outlineScale;
+        int pad = (int)Math.Ceiling(Hud.CrispOutlinePad(sz, ring)) + 1;
         float hh, tw;
         var f = GetFont(sz, st);
         int mmq = (int)Math.Round(sz * 4f);
         {
-            // 行宽/行高缓存：以前每帧每行都要 GetHeight + MeasureString 一次，
-            // 4K 字号下一行要 0.5~1.5ms，滚动时 8 行就是十几毫秒——这才是 draw 段的大头。
             string mkey = t + "|" + mmq + "|" + (int)st + "|" + (int)(ring * 10) + "|" + (int)rowW;
             float[] mm = null;
             lock (rowMetrics) { rowMetrics.TryGetValue(mkey, out mm); }
@@ -11044,7 +11228,7 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
             else
             {
                 hh = f.GetHeight(g);
-                tw = Math.Min(rowW, g.MeasureString(t, f).Width);
+                tw = Math.Min(rowW, g.MeasureString(t, f, PointF.Empty, StringFormat.GenericTypographic).Width);
                 lock (rowMetrics)
                 {
                     if (rowMetrics.Count > 768) rowMetrics.Clear();
@@ -11058,44 +11242,32 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
                 dtxt.Add(new DTxt { T = t, X = xD, Y = byD, Sz = sz, Ring = ring, H = hh, Argb = (uint)c.ToArgb(), Soft = inSoftPass, W = tw, Ys = 1f });
                 return;
             }
-            string key = t + "|" + ((int)sz) + "|" + (int)st + "|" + ((int)(ring * 10));
+            // 按（文本/字号/字重/描边/颜色）缓存高质量矢量渲染行图，静止与滚动均严格 1:1 贴图，不再压扁或套硬黑框
+            string key = t + "|" + ((int)Math.Round(sz * 2f)) + "|" + (int)st + "|" + ((int)(ring * 10)) + "|" + c.ToArgb().ToString("X8");
             Bitmap[] pair = null;
             lock (rowCache) { rowCache.TryGetValue(key, out pair); }
             if (pair == null)
             {
-                var nf = new Bitmap(Math.Max(8, (int)Math.Ceiling(tw) + pad * 2), Math.Max(8, (int)Math.Ceiling(hh) + pad * 2), PixelFormat.Format32bppArgb);
-                var no = new Bitmap(nf.Width, nf.Height, PixelFormat.Format32bppArgb);
+                var nf = new Bitmap(Math.Max(8, (int)Math.Ceiling(tw) + pad * 2 + 2), Math.Max(8, (int)Math.Ceiling(hh) + pad * 2), PixelFormat.Format32bppArgb);
                 using (var gf = Graphics.FromImage(nf))
-                using (var goo = Graphics.FromImage(no))
-                using (var b2 = new SolidBrush(Color.White))
-                using (var sf2 = new StringFormat
+                using (var sf2 = (StringFormat)StringFormat.GenericTypographic.Clone())
                 {
-                    Alignment = StringAlignment.Near,
-                    LineAlignment = StringAlignment.Center,
-                    FormatFlags = StringFormatFlags.NoWrap
-                })
-                {
-                    gf.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-                    goo.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-                    var rr = new RectangleF(pad, pad, tw + 1, hh);
-                    gf.DrawString(t, f, b2, rr, sf2);
-                    if (ring > 0f)
-                    {
-                        int n = ring < 1.5f ? 8 : (ring < 3f ? 12 : 20);
-                        for (int i = 0; i < n; i++)
-                        {
-                            double a = Math.PI * 2 * i / n;
-                            float dx = (float)(Math.Cos(a) * ring), dy = (float)(Math.Sin(a) * ring);
-                            goo.DrawString(t, f, b2, new RectangleF(rr.X + dx, rr.Y + dy, rr.Width, rr.Height), sf2);
-                        }
-                    }
+                    gf.Clear(Color.Transparent);
+                    Hud.SetupQuality(gf);
+                    sf2.Alignment = StringAlignment.Near;
+                    sf2.LineAlignment = StringAlignment.Center;
+                    sf2.FormatFlags |= StringFormatFlags.NoWrap;
+                    var rr = new RectangleF(pad, pad, tw + 4, hh);
+                    Color outC = outlineScale < 0.8f ? Color.FromArgb(140, 10, 12, 16) : Color.FromArgb(170, 10, 12, 16);
+                    float shA = outlineScale < 0.8f ? 0.28f : 0.40f;
+                    Hud.DrawCrispText(gf, t, f, rr, sf2, c, ring, outC, -1f, shA);
                 }
-                pair = new Bitmap[] { nf, no };
+                pair = new Bitmap[] { nf, null };
                 lock (rowCache)
                 {
-                    if (rowCache.Count > 96)
+                    if (rowCache.Count > 128)
                     {
-                        foreach (var kv in rowCache) { try { kv.Value[0].Dispose(); kv.Value[1].Dispose(); } catch { } }
+                        foreach (var kv in rowCache) { try { if (kv.Value[0] != null) kv.Value[0].Dispose(); if (kv.Value[1] != null) kv.Value[1].Dispose(); } catch { } }
                         rowCache.Clear();
                     }
                     rowCache[key] = pair;
@@ -11103,10 +11275,9 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
             }
             float x = alignRight ? right - tw : alignLeft;
             float by = y + (rowH - hh) / 2f;
-            // 严格 1:1 整数像素贴图，杜绝非等比纵向压扁与插值模糊
             int ix = (int)Math.Round(x - pad), iy = (int)Math.Round(by - pad);
+            // 严格 1:1 像素贴图：绝不做纵向压扁或横向拉伸
             g.DrawImage(pair[0], ix, iy, pair[0].Width, pair[0].Height);
-            if (ring > 0f) go.DrawImage(pair[1], ix, iy, pair[1].Width, pair[1].Height);
             rects.Add(new RectangleF(x, by, tw + 1, hh));
             cols.Add(c);
         }
@@ -11122,7 +11293,7 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
         {
             Font f;
             if (fontPool.TryGetValue(k, out f)) return f;
-            f = new Font("Microsoft YaHei UI", q / 4f, st, GraphicsUnit.Pixel);
+            f = Hud.MakeZhFont(q / 4f, st);
             fontPool[k] = f;
             return f;
         }
