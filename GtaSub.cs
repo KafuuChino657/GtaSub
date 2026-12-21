@@ -10406,11 +10406,9 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
         float rollPrev = Rup * ((float)Math.Sin(phiP) - (float)Math.Sin(-dphi));
         float rollMain = Rdn * (float)Math.Sin(phiC);
         float rollNext = Rdn * ((float)Math.Sin(phiN) - (float)Math.Sin(dphi));
-        // 上/下句的纵向弧缩放跟本句用同一套 cos(phi)，静止时正好等于设置弧度下的自然值，
-        // 否则上句是直的、本句是弯的，一眼就看出三行不在同一个弧上。
-        float ysPrev = (float)Math.Abs(Math.Cos(phiP));
-        float ysCur = (float)Math.Abs(Math.Cos(phiC));
-        float ysNext = (float)Math.Abs(Math.Cos(phiN));
+        // 严格保持 1:1 正常字面比例（不再用 cos(phi) 纵向压扁/横向拉伸汉字），仅保留平滑位置滚轮。
+        float ysPrev = 1f;
+        float ysNext = 1f;
 
         // 上句 → 当前句 → 下句
         // 注意：上/下句在 softPass 那一遍画（先画上下句、当前句压在上面），
@@ -10462,7 +10460,7 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
             float phi2 = phiP - dphi;
             float roll2 = Rup * ((float)Math.Sin(phi2) - (float)Math.Sin(-dphi));
             float py2 = curTop - (hZh + GapPx) + roll2;
-            float ys2 = Math.Abs((float)Math.Cos(phi2));
+            float ys2 = 1f;
             int a2 = (int)(neighbor.A * (1f - pAnim));
             if (a2 > 4)
             {
@@ -10508,7 +10506,7 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
             {
                 float rh = i == 0 ? hZh : ExtraRowHeight;
                 if (en.Length == 0 && pageCount == 1 && !Style.MusicFixedBox) rh = curSlot;   // 没有译文：中文占满整格居中
-                RowR(g, go, zl[pageStart + i], size, FontStyle.Regular, curColor, off, rh, rowW, right, rects, cols, 0.92f, ysCur);
+                RowR(g, go, zl[pageStart + i], size, FontStyle.Regular, curColor, off, rh, rowW, right, rects, cols, 0.92f, 1f);
                 off += rh;
             }
             float bottom = off + (en.Length > 0 ? hEn : 0f);   // 本句实际内容底（已含 rollMain）
@@ -10766,7 +10764,7 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
     // 不再因为差几个单词就往下一行折、把一句歌切成好几段。
     // 英文原句那条：整行先渲成一张位图（描边一次算完），滚动时只是平移贴图。
     // 以前的写法每帧要 8 次 DrawString 一条几百上千像素宽的长句，30fps 就把一个核吃满了
-    Bitmap enBmp; string enKey;
+    Bitmap enBmp, enOutBmp; string enKey;
     void RowRTicker(Graphics g, Graphics go, string text, float sizePx, Color c,
                     float y, float rowH, float rowW, float right,
                     List<RectangleF> rects, List<Color> cols)
@@ -10800,9 +10798,12 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
                 // 第一张图可能已经进了 dtick 队列，Dispose 掉再访问 Width 就抛“参数无效”。
                 // 跑马灯位图一张几百 KB、每句最多换两次，交给 GC 回收即可。
                 var nb = new Bitmap(Math.Max(8, (int)Math.Ceiling(tw) + pad * 2), Math.Max(8, (int)Math.Ceiling(hh) + pad * 2), PixelFormat.Format32bppArgb);
+                var no = new Bitmap(nb.Width, nb.Height, PixelFormat.Format32bppArgb);
                 using (var ng = Graphics.FromImage(nb))
+                using (var ngo = Graphics.FromImage(no))
                 {
                     ng.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                    ngo.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
                     using (var b2 = new SolidBrush(Color.White))
                     using (var sf2 = new StringFormat
                     {
@@ -10820,12 +10821,12 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
                             {
                                 double a = Math.PI * 2 * k2 / n;
                                 float dx = (float)(Math.Cos(a) * ring), dy = (float)(Math.Sin(a) * ring);
-                                ng.DrawString(text, f, b2, new RectangleF(rr.X + dx, rr.Y + dy, rr.Width, rr.Height), sf2);
+                                ngo.DrawString(text, f, b2, new RectangleF(rr.X + dx, rr.Y + dy, rr.Width, rr.Height), sf2);
                             }
                         }
                     }
                 }
-                enBmp = nb; enKey = key;
+                enBmp = nb; enOutBmp = no; enKey = key;
             }
         }
         if (tw <= rowW)
@@ -10837,7 +10838,8 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
                 enTickering = false; enScrollKey = null;
                 return;
             }
-            g.DrawImage(enBmp, x0 - pad, by - pad);
+            g.DrawImage(enBmp, (int)Math.Round(x0 - pad), (int)Math.Round(by - pad), enBmp.Width, enBmp.Height);
+            if (ring > 0f && enOutBmp != null) go.DrawImage(enOutBmp, (int)Math.Round(x0 - pad), (int)Math.Round(by - pad), enOutBmp.Width, enOutBmp.Height);
             rects.Add(new RectangleF(x0, by, tw + 1, hh)); cols.Add(c);
             enTickering = false;
             enScrollKey = null;
@@ -10860,9 +10862,13 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
             return;
         }
         var s1 = g.Save();
+        var s2 = go.Save();
         g.SetClip(clip);
-        g.DrawImage(enBmp, clipX - off - pad, by - pad);
+        go.SetClip(clip);
+        g.DrawImage(enBmp, (int)Math.Round(clipX - off - pad), (int)Math.Round(by - pad), enBmp.Width, enBmp.Height);
+        if (ring > 0f && enOutBmp != null) go.DrawImage(enOutBmp, (int)Math.Round(clipX - off - pad), (int)Math.Round(by - pad), enOutBmp.Width, enOutBmp.Height);
         g.Restore(s1);
+        go.Restore(s2);
         rects.Add(clip); cols.Add(c);
         enTickering = true;
     }
@@ -10915,8 +10921,8 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
                 List<RectangleF> rects, List<Color> cols, float arcPct, int dir, float yScale = 1f)
     {
         if (rowH <= 0 || rowW <= 0) return;
-        // 滚轮只做上下：行内不再左右弯，纵向压缩由调用方按 cos(弧角) 传进来
-        RowR(g, go, text, sizePx, FontStyle.Regular, c, y, rowH, rowW, right, rects, cols, 1f, yScale);
+        // 滚轮只做上下：行内不再左右弯，严格保持 1:1 正常字面比例
+        RowR(g, go, text, sizePx, FontStyle.Regular, c, y, rowH, rowW, right, rects, cols, 1f, 1f);
         return;
         float sz = sizePx;
         string tt = Fit(g, ref sz, text, rowW, FontStyle.Regular);
@@ -11049,7 +11055,7 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
             {
                 float xD = alignRight ? right - tw : alignLeft;
                 float byD = y + (rowH - hh) / 2f;
-                dtxt.Add(new DTxt { T = t, X = xD, Y = byD, Sz = sz, Ring = ring, H = hh, Argb = (uint)c.ToArgb(), Soft = inSoftPass, W = tw, Ys = yScale });
+                dtxt.Add(new DTxt { T = t, X = xD, Y = byD, Sz = sz, Ring = ring, H = hh, Argb = (uint)c.ToArgb(), Soft = inSoftPass, W = tw, Ys = 1f });
                 return;
             }
             string key = t + "|" + ((int)sz) + "|" + (int)st + "|" + ((int)(ring * 10));
@@ -11097,23 +11103,11 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
             }
             float x = alignRight ? right - tw : alignLeft;
             float by = y + (rowH - hh) / 2f;
-            if (Math.Abs(yScale - 1f) < 0.002f)
-            {
-                // 不缩放时走整数 1:1 贴图：GDI+ 命中快速 blit，不做插值采样。
-                // 原来即使是静止行也传浮点 RectangleF，走的是插值路径，4K 下一行要 0.5ms 上下。
-                int ix = (int)Math.Round(x - pad), iy = (int)Math.Round(by - pad);
-                g.DrawImage(pair[0], ix, iy, pair[0].Width, pair[0].Height);
-                if (ring > 0f) go.DrawImage(pair[1], ix, iy, pair[1].Width, pair[1].Height);
-            }
-            else
-            {
-                float dh = pair[0].Height * yScale;
-                float dby = by - pad + (pair[0].Height - dh) / 2f;
-                var dst = new RectangleF(x - pad, dby, pair[0].Width, dh);
-                g.DrawImage(pair[0], dst);
-                if (ring > 0f) go.DrawImage(pair[1], dst);
-            }
-            rects.Add(new RectangleF(x, by + hh * (1f - yScale) / 2f, tw + 1, hh * yScale));
+            // 严格 1:1 整数像素贴图，杜绝非等比纵向压扁与插值模糊
+            int ix = (int)Math.Round(x - pad), iy = (int)Math.Round(by - pad);
+            g.DrawImage(pair[0], ix, iy, pair[0].Width, pair[0].Height);
+            if (ring > 0f) go.DrawImage(pair[1], ix, iy, pair[1].Width, pair[1].Height);
+            rects.Add(new RectangleF(x, by, tw + 1, hh));
             cols.Add(c);
         }
     }
