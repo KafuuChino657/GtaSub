@@ -85,6 +85,16 @@
 - **引擎 build 4**：适配警察库 v2.1（police_metadata / police_sequence），resources.json 增登记 police_reset_audio；live / multi / veyra_worker 若干修正。新库必须配 build 4，旧库配新引擎照常跑
 - **库包和全量包**：四个库包重打，已含 v2.1 四库增量的数据，警察包里带 reset-audio.sqlite（音乐 70.6 → 48.1 MB、路人 168.9 → 78.1 MB）；新增 GtaSub_1.5.9_全量.zip（3.37 GB，解压即用）
 
+### 原生精简版（预告）
+
+原生精简版（VODKA 插件形态）正在开发中，**尚未完成，本版不提供下载**：
+
+- 计划做成 `GtaSub.asi` + `GtaSubNative.exe`，整个文件夹放进 VODKA 模组目录，进游戏自动启动，不需要另开外挂程序；
+- 计划直接从游戏内读取电台 / 语音 / 警情状态，不走外部 WASAPI 采音回环；
+- 目前还在调试和调整，完成后再单独发布，具体以之后的公告为准。
+
+当前 v1.6.6 仍以外挂版为准。
+
 ## 快捷键
 
 - `Shift+F5` 自由布局：拖位置、改大小，放到哪就是哪
