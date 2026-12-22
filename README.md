@@ -4,9 +4,18 @@
 
 游戏音频引擎里那条收音机、车载电台、商店音乐、路人闲聊、警用频道的声轨，被 [Veyra 本地化引擎（GameSub）](https://github.com/liusihang/Veyra-LocalizationPlus) 识别后，GtaSub 把中文字幕按游戏 HUD 的样子画在屏幕上：按当前播放位置走行、双语上下排、卡拉 OK 式逐句高亮。
 
-当前版本 **v1.6.5**。
+当前版本 **v1.6.6**。
 
-### 最近更新（v1.6.4 → v1.6.5）
+### 最近更新（v1.6.5 → v1.6.6）
+
+完整日志见 [docs/release-notes-1.6.6.md](docs/release-notes-1.6.6.md)。这一版合入 PR #9 的字幕/歌词渲染重做，并放出原生精简版预告。
+
+- **字幕 / 歌词渲染重做**：新的矢量描边与字体渲染（默认开启），修复描边吃字、锯齿、行距过紧、英文原词描边白块、歌词浮层压扁；原生版设置 →「字幕」页可切换「新字幕/歌词样式」，老样式随时可切回
+- **原生精简版（预告）**：`GtaSubNative.exe` + `GtaSub.asi`，放进 VODKA 模组即自动启动；直接走游戏内探针，不走外部采音回环；内置最新字幕库（歌词翻译 / 警频修正）
+- **渲染性能**：新样式缓存字体、路径与位图，整套字幕+歌词 HUD 压测约 47.2 ms/帧（旧样式分支约 66.9 ms/帧）
+- **网盘链接**：默认夸克网盘更新为 <https://pan.quark.cn/s/84172d334048>（提取码 `WKmx`）
+
+### 上一版（v1.6.4 → v1.6.5）
 
 完整日志见 [docs/release-notes-1.6.5.md](docs/release-notes-1.6.5.md)。这一版把手柄喇叭电台改成自动识别、修了警情卡片收起后的数据残留，并带来可选的内存优化引擎补丁。
 
@@ -77,6 +86,14 @@
 - **引擎 build 4**：适配警察库 v2.1（police_metadata / police_sequence），resources.json 增登记 police_reset_audio；live / multi / veyra_worker 若干修正。新库必须配 build 4，旧库配新引擎照常跑
 - **库包和全量包**：四个库包重打，已含 v2.1 四库增量的数据，警察包里带 reset-audio.sqlite（音乐 70.6 → 48.1 MB、路人 168.9 → 78.1 MB）；新增 GtaSub_1.5.9_全量.zip（3.37 GB，解压即用）
 
+### 原生精简版（预告）
+
+给 VODKA 用的原生插件形态，和上面的外挂版是两套入口：
+
+- 把解压出的整个 `GtaSub` 文件夹放进 `VODKA\mods\`，把里面的 `GtaSub.asi` 放到 `VODKA\mods\`，在 VODKA 模组页启用 `GtaSub.asi`；进游戏自动拉起 `GtaSubNative.exe`，不需要手动开程序。
+- 通过 `AudioProbe` 直接读游戏内的电台 / 语音 / 警情状态，不监听默认音频设备、不做 WASAPI 回环，不受手柄声道和切换输出设备影响。
+- 包内附 `先看这里-安装步骤.txt`；这是预告 / 抢先体验版，下载见 Release 附件 `GtaSub_native_slim_v1.6.6.zip` 或网盘同名包。
+
 ## 快捷键
 
 - `Shift+F5` 自由布局：拖位置、改大小，放到哪就是哪
@@ -139,7 +156,7 @@ GtaSub 自己不携带引擎和字幕库，它们来自 Veyra 官方 Release。�
 
 ### 网盘
 
-百度网盘里有全部文件（主程序、引擎、四路库，含 3.12 GB 的 police）：<https://pan.baidu.com/s/1uiTvqkgPl-2NcUTy-6J3rA?pwd=9qgw> ，提取码 `9qgw`。
+百度网盘里有全部文件（主程序、引擎、四路库，含 3.12 GB 的 police）：<https://pan.baidu.com/s/1uiTvqkgPl-2NcUTy-6J3rA?pwd=9qgw> ，提取码 `9qgw`。夸克网盘：<https://pan.quark.cn/s/84172d334048> ，提取码 `WKmx`。
 
 GitHub 直连慢、或 Release 附件下到一半断掉，就走这里。下完同样可以对着 [docs/SHA256SUMS.txt](docs/SHA256SUMS.txt) 核哈希。
 

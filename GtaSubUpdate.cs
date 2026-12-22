@@ -44,9 +44,9 @@ static class Upd
     public const string UpstreamUrl = "https://github.com/liusihang/Veyra-LocalizationPlus";
     // 网盘下载（引擎/字幕库整包），清单 pan/quark 字段没给时用默认值
     public const string DefaultPanUrl = "https://pan.baidu.com/s/1uiTvqkgPl-2NcUTy-6J3rA?pwd=9qgw";
-    public const string DefaultQuarkUrl = "https://pan.quark.cn/s/0ab25aa886d8";
+    public const string DefaultQuarkUrl = "https://pan.quark.cn/s/84172d334048";
     public const string DefaultPanCode = "9qgw";
-    public const string DefaultQuarkCode = "S9VB";
+    public const string DefaultQuarkCode = "WKmx";
 
     public static bool HasNew;        // 清单里的版本比本机新
     public static bool Ready;         // 新 exe 已下载并通过 sha256 校验，躺在 UpdateExe
