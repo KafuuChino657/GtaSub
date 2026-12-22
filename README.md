@@ -13,7 +13,7 @@
 - **字幕 / 歌词渲染重做**：新的矢量描边与字体渲染（默认开启），修复描边吃字、锯齿、行距过紧、英文原词描边白块、歌词浮层压扁
 - **渲染性能**：新样式缓存字体、路径与位图，整套字幕+歌词 HUD 压测约 47.2 ms/帧（旧样式分支约 66.9 ms/帧）
 - **网盘链接**：默认夸克网盘更新为 <https://pan.quark.cn/s/84172d334048>（提取码 `WKmx`）
-- **音乐歌词库 12-22 更新**：全库 829 首 / 34,543 条歌词（补齐缺译、修正时间轴与重复副歌覆盖，新增隐藏曲《Kamikazi》）；请到网盘重新下载 `GameSub_库_音乐歌词.zip` 覆盖 `GameSub\music`，主程序、引擎和其他库不用换
+- **音乐歌词库 12-22 更新**：全库 829 首 / 34,543 条歌词（补齐缺译、修正时间轴与重复副歌覆盖，新增隐藏曲《Kamikazi》）；请到网盘重新下载 `GameSub_库_音乐歌词（12.22更新）.zip` 覆盖 `GameSub\music`，主程序、引擎和其他库不用换
 
 ### 上一版（v1.6.4 → v1.6.5）
 
@@ -146,7 +146,7 @@ GtaSub 自己不携带引擎和字幕库，它们来自 Veyra 官方 Release。�
 | `GtaSub_Engine_patch_1.6.2.zip` | 只换 exe、引擎不换的人补这一包（5 个 py，含新增的 `police_reset_audio.py`） | 0.04 MB | 可选 | [Releases](https://github.com/k1447266100-alt/GtaSub/releases) |
 | `GtaSub_1.6.2_全量.zip` | 全量包：exe、ini、文档 + 整个 `GameSub\`（含 police 3.6 GB 数据），解压即用，不用再单独下主程序和库 | 3.38 GB | 可选 | [网盘](https://pan.baidu.com/s/1uiTvqkgPl-2NcUTy-6J3rA?pwd=9qgw) |
 | `GameSub_库_电台.zip` | 电台、新闻、播客字幕库 | 34.5 MB | 推荐 | [网盘](https://pan.baidu.com/s/1uiTvqkgPl-2NcUTy-6J3rA?pwd=9qgw) |
-| `GameSub_库_音乐歌词.zip` | 音乐歌词库（12-22 歌词修正版） | 48.8 MB | 推荐 | [网盘](https://pan.baidu.com/s/1uiTvqkgPl-2NcUTy-6J3rA?pwd=9qgw) |
+| `GameSub_库_音乐歌词（12.22更新）.zip` | 音乐歌词库（12-22 歌词修正版） | 48.8 MB | 推荐 | [网盘](https://pan.baidu.com/s/1uiTvqkgPl-2NcUTy-6J3rA?pwd=9qgw) |
 | `GameSub_库_路人.zip` | 路人闲聊、电话通话库 | 78.1 MB | 可选 | [网盘](https://pan.baidu.com/s/1uiTvqkgPl-2NcUTy-6J3rA?pwd=9qgw) |
 | `GameSub_库_警察.zip` | 警用频道库 | 3.12 GB | 可选 | [网盘](https://pan.baidu.com/s/1uiTvqkgPl-2NcUTy-6J3rA?pwd=9qgw) |
 
