@@ -17,7 +17,7 @@
 - **字幕库**：内置整理后的 `gtasub_subs.pack.sqlite`（含近期歌词翻译修正、警频代号修正）以及 `catalog.vsc` / `probe_map.sqlite` / `police-slim.pack`。
 - **体验**：保留方位聚焦、路人字幕按离玩家最近的两组对话显示、警用卡片 / 副条、歌词双语同步；新增新旧样式切换、单实例唤醒（重复运行 `GtaSubNative.exe --settings` 会把已有设置窗置前）。
 - **状态**：预告 / 抢先体验版。随包附 `先看这里-安装步骤.txt`；当前仅提供原生精简版压缩包，安装前请确认 VODKA 版本能正常加载 `GtaSub.asi`。
-- **下载**：GitHub Release 附件 `GtaSub_native_slim_v1.6.6.zip`，或网盘中的 `GtaSub_原生精简版_v1.6.6.zip`。
+- **下载**：GitHub Release 附件 `GtaSub_native_slim_v1.6.6.zip`（单个完整包）；百度网盘「字幕」文件夹内为两个分卷 `GtaSub_原生精简版_v1.6.6.zip.001` / `.002` 和 `合并原生精简版分卷.bat`，下到同一目录双击该 bat 合并后解压。
 
 ## 其他
 

@@ -68,6 +68,11 @@ GtaSub 字幕插件 · 下载说明（2026-12-22 更新，版本 1.6.6）
   也不会去监听系统音频。包名为 GtaSub_原生精简版_v1.6.6.zip（GitHub 附件名
   GtaSub_native_slim_v1.6.6.zip）；另有同版本的原生版压缩包供测试。
 
+  网盘里的包因单文件上传大小限制拆成两个分卷：
+  GtaSub_原生精简版_v1.6.6.zip.001 和 .002（都放在「字幕」文件夹）。
+  把两个分卷和「合并原生精简版分卷.bat」下到同一目录，双击 bat 会合并出完整 zip；
+  GitHub Release 附件是单个完整包，不需要合并。
+
   怎么装：
   1. 把解压出来的整个 GtaSub 文件夹放进 VODKA\mods\ ，
      放好后应是 VODKA\mods\GtaSub\GtaSubNative.exe 。

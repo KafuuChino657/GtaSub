@@ -92,7 +92,7 @@
 
 - 把解压出的整个 `GtaSub` 文件夹放进 `VODKA\mods\`，把里面的 `GtaSub.asi` 放到 `VODKA\mods\`，在 VODKA 模组页启用 `GtaSub.asi`；进游戏自动拉起 `GtaSubNative.exe`，不需要手动开程序。
 - 通过 `AudioProbe` 直接读游戏内的电台 / 语音 / 警情状态，不监听默认音频设备、不做 WASAPI 回环，不受手柄声道和切换输出设备影响。
-- 包内附 `先看这里-安装步骤.txt`；这是预告 / 抢先体验版，下载见 Release 附件 `GtaSub_native_slim_v1.6.6.zip` 或网盘同名包。
+- 包内附 `先看这里-安装步骤.txt`；这是预告 / 抢先体验版，下载见 Release 附件 `GtaSub_native_slim_v1.6.6.zip`；百度网盘「字幕」文件夹内提供两个分卷 `.001` / `.002` 和合并脚本 `合并原生精简版分卷.bat`。
 
 ## 快捷键
 
