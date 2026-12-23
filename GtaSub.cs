@@ -1620,6 +1620,7 @@ class Worker
 static class Style
 {
     public static int SubSize = 27;          // 字幕字号（96dpi 基准）
+    public static int SubEnGap = 0;          // 中文行与英文行之间的行距微调（逻辑 px，0=默认，正更松、负更紧）
     public static int EnSize = 0;            // 主字幕条英文行字号，逻辑 px；0 = 中文的 68%
     public static int EnPolicePlate = 0;     // 警用牌匾底部英文行；0 = 牌匾中文的 68%
     public static int EnPoliceExtra = 0;     // 警用副条（普通字幕条）英文行；0 = 它自己中文的 68%
@@ -2809,21 +2810,19 @@ class Hud : Form
             string p = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "hud-debug.log");
             lock (logGate)
             {
-                // 诊断模式日志会暴涨：超过 64MB 就改名成 hud-debug.1.log，只留上一份，别把盘写满
-                if (Style.VerboseLog)
+                // 日志都做大小轮转：普通模式 8MB、诊断模式 64MB，只留上一份 hud-debug.1.log
+                try
                 {
-                    try
+                    long cap = Style.VerboseLog ? 64L * 1024 * 1024 : 8L * 1024 * 1024;
+                    var fi = new FileInfo(p);
+                    if (fi.Exists && fi.Length > cap)
                     {
-                        var fi = new FileInfo(p);
-                        if (fi.Exists && fi.Length > 64L * 1024 * 1024)
-                        {
-                            string old = Path.Combine(Path.GetDirectoryName(p), "hud-debug.1.log");
-                            try { if (File.Exists(old)) File.Delete(old); } catch { }
-                            try { File.Move(p, old); } catch { }
-                        }
+                        string old = Path.Combine(Path.GetDirectoryName(p), "hud-debug.1.log");
+                        try { if (File.Exists(old)) File.Delete(old); } catch { }
+                        try { File.Move(p, old); } catch { }
                     }
-                    catch { }
                 }
+                catch { }
                 File.AppendAllText(p, DateTime.Now.ToString("HH:mm:ss.fff ") + s + Environment.NewLine, Encoding.UTF8);
             }
         }
@@ -5624,7 +5623,7 @@ class Hud : Form
             : Math.Max(9, (int)Math.Round(EnFitPx(source, enWant,
                 Math.Max(200f, (500 - 40 - 130) * pu), Math.Max(9f, pxCap * 0.44f))));
         int pxMeta = Math.Max(9, (int)Math.Round(11 * pu));
-        float pad = 12 * pu, padV = 8 * pu, gapLine = 2 * pu, radius = 2 * pu, badgeGap = 9 * pu;
+        float pad = 12 * pu, padV = 8 * pu, gapLine = Math.Max(0f, 2 * pu + Style.SubEnGap * pu), radius = 2 * pu, badgeGap = 9 * pu;
         float iconW = 12 * pu;
 
         using (var gm = Graphics.FromHwnd(IntPtr.Zero))
@@ -6230,7 +6229,7 @@ class Hud : Form
             : Math.Max(9, (int)Math.Round(EnFitPx(source, enWant,
                 Math.Max(200f, (500 - 40 - 130) * pu), Math.Max(9f, pxCap * 0.44f))));
         int pxMeta = Math.Max(9, (int)Math.Round(11 * pu));
-        float pad = 12 * pu, padV = 8 * pu, gapLine = 2 * pu, radius = 2 * pu, badgeGap = 9 * pu;
+        float pad = 12 * pu, padV = 8 * pu, gapLine = Math.Max(0f, 2 * pu + Style.SubEnGap * pu), radius = 2 * pu, badgeGap = 9 * pu;
         float iconW = 12 * pu;
 
         using (var gm = Graphics.FromHwnd(IntPtr.Zero))
@@ -6418,7 +6417,7 @@ class Hud : Form
         int pxSrc = Math.Max(9, (int)Math.Round(Style.EnPxFor(Style.EnPoliceExtra, px, 0.68f)));
         // 有英文行时留出舒适上下间距，同时确保描边与投影不被裁剪
         float pad = Math.Max((source.Length > 0 ? 10f : 6f) * unit, CrispOutlinePad(px, Style.OutPolice));
-        float gapLine = Math.Max(4f * unit, px * 0.16f);
+        float gapLine = 1f * unit + Style.SubEnGap * unit;
         // 英文行最多占 82% 屏宽，超了就压字号（最低压到中文的 55%），压不下才跑马灯
         float pxSrcFit = Style.MusicEnScroll ? pxSrc
             : EnFitPx(source, pxSrc, Math.Max(240f, designW * 0.82f - pad * 2), Math.Min(pxSrc, Math.Max(11f, pxSrc * 0.55f)));
@@ -6472,7 +6471,7 @@ class Hud : Form
                                                                        : bx + (lineW - w2) * 0.5f);
                         if (bxSrc + w2 > pad + inner) bxSrc = pad + inner - w2;
                         if (bxSrc < pad) bxSrc = pad;
-                        float enY = pad + h1 + gapLine;
+                        float enY = pad + h1 + gapLine - h2 * 0.14f;
                         float clipW = (tickerOverflow > 0.5f || tickerOverflowSrc > 0.5f)
                             ? inner : Math.Max(inner, Math.Max(lineW, w2b) + pad);
                         var st = g.Save();
@@ -6553,7 +6552,7 @@ class Hud : Form
         int pxSrc = Math.Max(9, (int)Math.Round(Style.EnPxFor(Style.EnLane, px, 0.68f)));
         // 有英文行时留出舒适上下间距，同时确保圆角描边与投影不被裁剪
         float pad = Math.Max((source.Length > 0 ? 10f : 6f) * unit, CrispOutlinePad(px, Style.OutNpc));
-        float gapLine = Math.Max(4f * unit, px * 0.16f);
+        float gapLine = 1f * unit + Style.SubEnGap * unit;
         // 先按中文那行定块宽：英文过长（自己就超过 82% 屏宽）时，条不再被英文撑宽，
         // 滚动窗口就取中文那一行的宽度，英文在这个宽度里滚。
         int wiPre; float innerPre; bool enTooLong;
@@ -6626,8 +6625,8 @@ class Hud : Form
                                    : (enAlign == "left" ? pad : pad + Math.Max(0f, inner - w2) * 0.5f);
                         if (srcX + w2 > pad + inner) srcX = pad + inner - Math.Min(inner, w2);
                         if (srcX < pad) srcX = pad;
-                        float enY = pad + h1 + gapLine;
-                        inkCutY = pad + h1 + gapLine * 0.5f;
+                        float enY = pad + h1 + gapLine - h2 * 0.14f;
+                        inkCutY = pad + h1 + gapLine * 0.5f - h2 * 0.06f;
                         float clipW = (tickerOverflow > 0.5f || tickerOverflowSrc > 0.5f)
                             ? inner : Math.Max(inner, Math.Max(lineW, w2b) + pad);
                         var st = g.Save();
@@ -7991,7 +7990,7 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
                             sfL.FormatFlags |= StringFormatFlags.NoWrap;
                             float h1 = f1.GetHeight(go);
                             float h2 = f2.GetHeight(go);
-                            float gap = Math.Max(4f * scale, fontSize * 0.16f);
+                            float gap = 1.5f * Math.Max(1f, fontSize / Math.Max(1f, Style.SubSize)) + Style.SubEnGap * scale;
                             float totalH = 0;
                             if (line1.Length > 0) totalH += h1;
                             if (en2.Length > 0) totalH += h2 + (line1.Length > 0 ? gap : 0f);
@@ -8049,7 +8048,7 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
                                 else bx2 = (w - ink2) / 2f;
                                 if (bx2 < 8) bx2 = 8;
                                 if (over2 <= 0.5f && bx2 + ink2 > w - 4) bx2 = Math.Max(8f, w - 4 - ink2);
-                                float enY = line1.Length > 0 ? y + gap : y;
+                                float enY = line1.Length > 0 ? y + gap - h2 * 0.12f : y;
                                 rect2 = over2 > 0.5f ? new RectangleF(enPad, enY, avail2, h2) : new RectangleF(bx2, enY, ink2, h2);
                                 var draw2 = new RectangleF(bx2 - offE, enY, Math.Max(avail2, ink2) + 6, h2);
                                 float ringEn = Style.EnRing(Style.EnOutRadio, mainRing);
@@ -8091,7 +8090,7 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
                     {
                         float h1 = f1.GetHeight(g);
                         float h2 = f2.GetHeight(g);
-                        float gap = Math.Max(4f * scale, fontSize * 0.16f);
+                        float gap = 1.5f * Math.Max(1f, fontSize / Math.Max(1f, Style.SubSize)) + Style.SubEnGap * scale;
                         float totalH = 0;
                         if (line1.Length > 0) totalH += h1;
                         if (en2.Length > 0) totalH += h2 + gap;
@@ -8159,7 +8158,7 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
                             else bx2 = (w - ink2) / 2f;
                             if (bx2 < 8) bx2 = 8;
                             if (over2 <= 0.5f && bx2 + ink2 > w - 4) bx2 = Math.Max(8f, w - 4 - ink2);
-                            float enY = line1.Length > 0 ? y + gap : y;
+                            float enY = line1.Length > 0 ? y + gap - h2 * 0.12f : y;
                             if (over2 > 0.5f) rect2 = new RectangleF(enPad, enY, avail2, h2);
                             else rect2 = new RectangleF(bx2, enY, ink2, h2);
                             var draw2 = new RectangleF(bx2 - offE, enY, Math.Max(avail2, ink2) + 6, h2);
@@ -11481,7 +11480,7 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
 
 class SettingsForm : Form
 {
-    NumericUpDown subSize, enSize, musSize;
+    NumericUpDown subSize, subEnGap, enSize, musSize;
     NumericUpDown enLane, enMusic, enPlate, enExtra;
     NumericUpDown enOutRadio, enOutPlate, enOutExtra, enOutLane, enOutMusic;
     Button enColRadio, enColPlate, enColExtra, enColLane, enColMusic;
@@ -11751,6 +11750,15 @@ class SettingsForm : Form
         preNpcCk.Click += (s2, e) => { if (!loading) Apply(); };
         gs.Controls.Add(preRadioCk);
         gs.Controls.Add(preNpcCk);
+
+        // 中文行和英文字幕行之间的间距微调（所有双语字幕条共用；0 = 默认）
+        subEnGap = new NumericUpDown
+        {
+            Name = "subEnGap", Left = 350, Top = 150, Width = 56,
+            Minimum = -4, Maximum = 24, Value = Math.Max(-4, Math.Min(24, Style.SubEnGap))
+        };
+        tipPre.SetToolTip(subEnGap, "中文字幕和英文字幕行之间的间距（px）：0 = 默认，正数更松，负数更紧。\n主字幕、路人、警用副条等双语字幕统一生效。");
+        gs.Controls.Add(subEnGap);
 
         npcTagCk = new CheckBox
         {
@@ -12576,6 +12584,7 @@ class SettingsForm : Form
         Controls.Add(tip);
 
         subSize.ValueChanged += (s2, e) => Apply();
+        if (subEnGap != null) subEnGap.ValueChanged += (s2, e) => { if (!loading) Apply(); };
         enSize.ValueChanged += (s2, e) => { if (!loading) Apply(); };
         musSize.ValueChanged += (s2, e) => ApplyScope("music");
         musOn.CheckedChanged += (s2, e) =>
@@ -13602,6 +13611,7 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
         try
         {
             subSize.Value = Clamp(subSize, Style.SubSize);
+            if (subEnGap != null) subEnGap.Value = Clamp(subEnGap, Style.SubEnGap);
             enSize.Value = Clamp(enSize, Style.EnSize);
             enLane.Value = Clamp(enLane, Style.EnLane);
             enMusic.Value = Clamp(enMusic, Style.EnMusic);
@@ -13783,7 +13793,7 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
     {
         // 默认值 = 本机现在调好的这套（2026-12-07 固化）
         loading = true;
-        Style.SubSize = 27; Style.EnSize = 0; Style.SubPos = "bottom"; Style.SubColor = Color.FromArgb(250, 250, 250);
+        Style.SubSize = 27; Style.SubEnGap = 0; Style.EnSize = 0; Style.SubPos = "bottom"; Style.SubColor = Color.FromArgb(250, 250, 250);
         Style.EnPolicePlate = 0; Style.EnPoliceExtra = 0; Style.EnLane = 0; Style.EnMusic = 0;
         Style.SpeakerColor = Color.FromArgb(243, 141, 189);
         Style.CaptionsOn = true;
@@ -13803,7 +13813,7 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
         Style.MusicPrevColor = Color.FromArgb(255, 255, 255);
         Style.MusicTitleColor = Color.FromArgb(255, 255, 255);
         Style.MusicWidth = 23; Style.MusicTop = 48;
-        subSize.Value = 27; enSize.Value = 0; capOn.Checked = true;
+        subSize.Value = 27; if (subEnGap != null) subEnGap.Value = 0; enSize.Value = 0; capOn.Checked = true;
         enLane.Value = 0; enMusic.Value = 0; enPlate.Value = 0; enExtra.Value = 0;
         enOutRadio.Value = -1; enOutPlate.Value = -1; enOutExtra.Value = -1; enOutLane.Value = -1; enOutMusic.Value = -1;
         enAlphaRadio.Value = 100; enAlphaPlate.Value = 100; enAlphaExtra.Value = 100; enAlphaLane.Value = 100; enAlphaMusic.Value = 100;
@@ -13939,6 +13949,7 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
         try
         {
             Style.SubSize = (int)subSize.Value;
+            if (subEnGap != null) Style.SubEnGap = (int)subEnGap.Value;
             Style.EnSize = (int)enSize.Value;
             Style.EnOutRadio = (float)enOutRadio.Value; Style.EnOutPlate = (float)enOutPlate.Value;
             Style.EnOutExtra = (float)enOutExtra.Value; Style.EnOutLane = (float)enOutLane.Value;
@@ -14117,7 +14128,7 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
 static class Program
 {
     public const string Ver = "1.6.6";   // 版本号：发出去之后更新只换 exe，这里能看出对方跑的是哪版
-    public const int Rev = 0;            // 同版本小修修订号：Ver 不变也能靠它触发自动更新（0 = 首发）
+    public const int Rev = 1;            // 同版本小修修订号：Ver 不变也能靠它触发自动更新（0 = 首发）
     // 引擎 resources.json 的绝对路径：客户端要拿它旁边的 npc/speaker_keys.json
     public static string ResourcesFile = "";
 
@@ -14580,6 +14591,7 @@ static class Program
         ini["update_url"] = (Upd.FeedUrl ?? "").Trim();
         ini["auto_update"] = Upd.AutoCheck ? "on" : "off";
         ini["sub_size"] = Style.SubSize.ToString(CultureInfo.InvariantCulture);
+        ini["sub_en_gap"] = Style.SubEnGap.ToString(CultureInfo.InvariantCulture);
         ini["en_size"] = Style.EnSize.ToString(CultureInfo.InvariantCulture);
         ini["en_police_plate_size"] = Style.EnPolicePlate.ToString(CultureInfo.InvariantCulture);
         ini["en_police_extra_size"] = Style.EnPoliceExtra.ToString(CultureInfo.InvariantCulture);
@@ -14983,6 +14995,23 @@ static class Program
             }
             catch { }
         }
+
+        // hud-debug.log 每次启动另起一份，上一轮只留唯一备份 hud-debug.1.log，
+        // 避免普通模式无限追加，把旧版本/旧测试记录和新测试混在一起
+        if (hud)
+        {
+            try
+            {
+                string hp = Path.Combine(dir, "hud-debug.log");
+                if (File.Exists(hp))
+                {
+                    string old = Path.Combine(dir, "hud-debug.1.log");
+                    try { if (File.Exists(old)) File.Delete(old); } catch { }
+                    try { File.Move(hp, old); } catch { }
+                }
+            }
+            catch { }
+        }
         var ini = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         string iniSrc = iniPath;
         if (!File.Exists(iniSrc))
@@ -15056,6 +15085,7 @@ static class Program
         Style.SubColor = Style.Parse(Get(ini, "sub_color", "#FAFAFA"), Color.FromArgb(250, 250, 250));
         Style.SpeakerColor = Style.Parse(Get(ini, "speaker_color", "#F38DBD"), Color.FromArgb(243, 141, 189));
         Style.SubSize = int.Parse(Get(ini, "sub_size", fontSize.ToString(CultureInfo.InvariantCulture)), CultureInfo.InvariantCulture);
+        Style.SubEnGap = Math.Max(-4, Math.Min(24, int.Parse(Get(ini, "sub_en_gap", "0"), CultureInfo.InvariantCulture)));
         Style.EnSize = int.Parse(Get(ini, "en_size", "0"), CultureInfo.InvariantCulture);
         Style.EnPolicePlate = int.Parse(Get(ini, "en_police_plate_size", "0"), CultureInfo.InvariantCulture);
         Style.EnOutRadio = LoadF(ini, "en_out_radio", -1); Style.EnOutPlate = LoadF(ini, "en_out_plate", -1);
