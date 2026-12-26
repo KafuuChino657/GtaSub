@@ -5161,6 +5161,15 @@ class Hud : Form
         {
             newUntil = minUntil;
         }
+        // 卡片下方警情窄字幕：支持叠放多条后不需要单条挂太久，统一提前 2.0s 收起并封顶 4.0s（保底 1.5s）
+        if (PoliceMode == 1 && !PreviewForce && (line1.Length > 0 || line2.Length > 0))
+        {
+            newUntil -= 2000000L;
+            long polMin = nowUs + 1500000L;
+            long polMax = nowUs + 4000000L;
+            if (newUntil < polMin) newUntil = polMin;
+            if (newUntil > polMax) newUntil = polMax;
+        }
         // 刚收掉的同一句又被推回来（识别窗口重复覆盖）时不要再弹，避免闪一下
         // 预览不受这套防抖约束，否则关掉再开就再也看不见样例
         if (!PreviewForce && (line1.Length > 0 || line2.Length > 0) && line1 == lastHiddenText && nowUs - lastHiddenUs < 2000000)
@@ -7987,7 +7996,7 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
                         var it = plateItems[i];
                         if (it.UntilUs > 0 && now > it.UntilUs && (it.Zh.Length > 0 || it.En.Length > 0))
                         {
-                            if (it.GraceUntilUs == 0) it.GraceUntilUs = now + 750000;
+                            if (it.GraceUntilUs == 0) it.GraceUntilUs = now + 200000;
                             else if (now > it.GraceUntilUs)
                             {
                                 lastHiddenText = it.Zh;
