@@ -5066,6 +5066,8 @@ class Hud : Form
         string zh = translation ?? "";
         string en = source ?? "";
         string old1 = line1, old2 = line2;
+        string prev1 = line1, prev2 = line2, prevSpk = speaker;
+        long prevUntil = untilUs, prevGrace = graceUntilUs;
         if (zh.Length == 0 && en.Length == 0) { line1 = line2 = ""; }
         else if (zh.Length > 0 && en.Length > 0) { line1 = zh; line2 = en; }
         else { line1 = zh.Length > 0 ? zh : en; line2 = ""; }
@@ -5118,8 +5120,6 @@ class Hud : Form
             }
         }
         // 警情条（卡片下方窄条）：记录最近几句，允许最多 3 条同时叠放
-        string prev1 = line1, prev2 = line2, prevSpk = speaker;
-        long prevUntil = untilUs, prevGrace = graceUntilUs;
         if (PoliceMode == 1 && zh.Length == 0 && en.Length == 0)
         {
             plateItems.Clear();
@@ -5916,7 +5916,8 @@ class Hud : Form
 
         using (var gm = Graphics.FromHwnd(IntPtr.Zero))
         {
-            bool hasText = plateItems.Count > 0 || primary.Length > 0 || source.Length > 0;
+            // 卡片下方窄条以 plateItems 队列为唯一数据源，避免被拦截的残留 line1/line2 画出僵尸字幕
+            bool hasText = plateItems.Count > 0;
             // 「卡片下方的字幕」这一整条（淡黑底 + 色轨 + 调度徽标 + 中英两行）就是一个开关，
             // 关了整条都不画；上面那张状态卡归「警用卡片」开关管，两者互不影响。
             bool showPlate = visibleOn && hasText && Style.PoliceCapOn;
@@ -5927,29 +5928,14 @@ class Hud : Form
             {
                 if (showPlate && !Style.PoliceCapSplit)
                 {
-                    if (plateItems.Count > 0)
+                    for (int i = 0; i < plateItems.Count; i++)
                     {
-                        for (int i = 0; i < plateItems.Count; i++)
-                        {
-                            int bh;
-                            var pb = RenderSinglePlate(gm, plateItems[i], pu, out bh);
-                            if (bh > bandHi) bandHi = bh;
-                            plateBmps.Add(pb);
-                            if (pb.Width > platesW) platesW = pb.Width;
-                            platesH += pb.Height + (i > 0 ? plateGap : 0);
-                        }
-                    }
-                    else
-                    {
-                        var tmp = new PlateItem { Zh = line1, En = line2, Speaker = speaker, TickerOff = tickerOff, TickerStartUs = tickerStartUs };
                         int bh;
-                        var pb = RenderSinglePlate(gm, tmp, pu, out bh);
+                        var pb = RenderSinglePlate(gm, plateItems[i], pu, out bh);
                         if (bh > bandHi) bandHi = bh;
                         plateBmps.Add(pb);
-                        platesW = pb.Width;
-                        platesH = pb.Height;
-                        tickerOverflow = tmp.TickerOverflow;
-                        tickerOverflowSrc = tmp.TickerOverflowSrc;
+                        if (pb.Width > platesW) platesW = pb.Width;
+                        platesH += pb.Height + (i > 0 ? plateGap : 0);
                     }
                 }
                 int minBandW = (int)Math.Ceiling(180 * pu) + 1;
