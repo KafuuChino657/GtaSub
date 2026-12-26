@@ -1756,7 +1756,7 @@ static class Style
     public static int PoliceShiftY = -30;     // 警情面板垂直微调
     // 警用电台字幕：额外一条「普通字幕条」，跟牌匾、状态卡同时显示，互不占用
     public static bool PoliceCapOn = true;    // 警用卡片下方那条字幕（警用电台文字）独立开关
-    public static bool PoliceExtra = true;    // 额外普通字幕条开关（多一条，不是替换）：打包默认开，屏幕中间那三条纯文字
+    public static bool PoliceExtra = false;   // 额外普通字幕条开关（多一条，不是替换）：默认关，需要时可在设置里手动打开
     public static bool VerboseLog = false;    // 诊断模式：详细日志 + 游戏退出后弹「导出诊断日志」
     public static bool PoliceExtraStack = true;  // 新句怎么上屏：true=另起一层叠在最下层（最多三条）；false=直接替换最老那句
     public static int PoliceExtraSize = 30;   // 这条字幕条的字号（逻辑 px）
@@ -14021,7 +14021,7 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
         policeOn.Checked = true; policeSize.Value = 100; polSideVal = "left"; polSideL.Checked = true; polSideC.Checked = false; polSideR.Checked = false;
         polCardAlignVal = "left"; if (polCardAlignL != null) { polCardAlignL.Checked = true; polCardAlignC.Checked = false; polCardAlignR.Checked = false; }
         if (polCardW != null) polCardW.Value = 0;
-        Style.PoliceExtra = true; Style.PoliceCapOn = true;
+        Style.PoliceExtra = false; Style.PoliceCapOn = true;
         Style.PoliceCapSplit = false;
         Style.MultiLane = true;
         Style.EngineStep = 0.25; if (stepR025 != null) stepR025.Checked = true;
@@ -15344,11 +15344,7 @@ static class Program
         Style.PoliceStatusOn = Get(ini, "police_status", "on") == "on";
         Style.PoliceCapOn = Get(ini, "police_cap", "on") == "on";
         Style.PoliceCapSplit = Get(ini, "cap_split", "off") == "on";
-        Style.PoliceExtra = Get(ini, "police_extra", "on") == "on";
-        // 中间那条纯文字改成默认开：老 ini 里存的 off 是上一版的默认值带出来的，
-        // 不是用户的选择。迁移一次强制打开，写进 police_extra_default=on 之后
-        // 再关掉就按用户自己的来。
-        if (Get(ini, "police_extra_default", "") != "on") Style.PoliceExtra = true;
+        Style.PoliceExtra = Get(ini, "police_extra", "off") == "on";
         Style.PoliceExtraStack = Get(ini, "police_extra_stack", "on") == "on";
         Style.VerboseLog = Get(ini, "verbose_log", "off") == "on";
         Style.MultiLane = true;   // 不再给开关，固定多路
